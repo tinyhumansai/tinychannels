@@ -1663,7 +1663,9 @@ async fn tls_failure_never_falls_back_to_plaintext() {
         let mut first_byte = [0; 1];
         socket.read_exact(&mut first_byte).await.unwrap();
         socket.shutdown().await.unwrap();
-        (first_byte[0], first_byte.to_vec())
+        let mut transcript = first_byte.to_vec();
+        socket.read_to_end(&mut transcript).await.unwrap();
+        (first_byte[0], transcript)
     });
     let mut channel = imap_channel(&["*"], 30);
     channel.config.imap_port = port;
