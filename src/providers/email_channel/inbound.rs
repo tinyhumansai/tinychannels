@@ -3,7 +3,7 @@
 //! legacy channel as the fallback for text.
 
 use super::native::{EMAIL_MAX_FILE_BYTES, EMAIL_MAX_VOICE_BYTES, bare_id};
-use super::{EmailChannel, ParsedEmail};
+use super::{EmailChannel, ImapSession, ImapStream, ImapTransport, ParsedEmail};
 #[cfg(test)]
 use crate::providers::native::inbound::publish;
 use crate::providers::native::inbound::{
@@ -11,15 +11,24 @@ use crate::providers::native::inbound::{
 };
 #[cfg(test)]
 use crate::traits::ChannelMessage;
+use anyhow::{Result, anyhow};
+use async_imap::Session;
 use mail_parser::{HeaderValue, MessageParser, MimeHeaders};
+use rustls::DigitallySignedStruct;
+use rustls::client::WebPkiServerVerifier;
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::{ClientConfig, RootCertStore};
+use rustls_pki_types::{CertificateDer, ServerName, UnixTime, pem::PemObject};
 use serde_json::json;
+use std::sync::Arc;
 use tinychannels_bus::{
     ChannelInboundEnvelope, ChannelRef, ConversationKind, ConversationRef, SenderRef,
 };
+use tokio::net::TcpStream;
 #[cfg(test)]
 use tokio::sync::mpsc;
 use tokio::time::{sleep, timeout};
-use tracing::info;
+use tracing::{debug, error, info, warn};
 
 /// Bound on one IMAP connect + TLS + login attempt. Without it a server that
 /// accepts TCP and never answers would hold the reconnect loop forever.
@@ -29,6 +38,93 @@ fn email_ref() -> ChannelRef {
     ChannelRef {
         id: "email".into(),
         account_id: None,
+    }
+}
+
+#[derive(Debug)]
+struct NoVerify;
+
+impl ServerCertVerifier for NoVerify {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> std::result::Result<ServerCertVerified, rustls::Error> {
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+        Ok(HandshakeSignatureValid::assertion())
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+        Ok(HandshakeSignatureValid::assertion())
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        rustls::crypto::ring::default_provider()
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+#[derive(Debug)]
+struct PinnedVerifier {
+    verifier: Arc<WebPkiServerVerifier>,
+    expected: Vec<u8>,
+}
+
+impl ServerCertVerifier for PinnedVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        server_name: &ServerName<'_>,
+        ocsp_response: &[u8],
+        now: UnixTime,
+    ) -> std::result::Result<ServerCertVerified, rustls::Error> {
+        if end_entity.as_ref() != self.expected.as_slice() {
+            return Err(rustls::Error::General(
+                "IMAP certificate pin mismatch".into(),
+            ));
+        }
+        self.verifier
+            .verify_server_cert(end_entity, intermediates, server_name, ocsp_response, now)
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+        self.verifier.verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+        self.verifier.verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.verifier.supported_verify_schemes()
     }
 }
 
@@ -281,26 +377,112 @@ impl EmailChannel {
         "(no readable content)".to_string()
     }
 
-    /// Connect to IMAP server with TLS and authenticate
-    #[cfg(feature = "email")]
-    pub(super) async fn connect_imap(&self) -> Result<ImapSession> {
-        let addr = format!("{}:{}", self.config.imap_host, self.config.imap_port);
-        debug!("Connecting to IMAP server at {}", addr);
+    pub(super) fn imap_tls_connector(&self) -> Result<tokio_rustls::TlsConnector> {
+        if self.config.imap_accept_invalid_certs && self.config.imap_pinned_cert_file.is_some() {
+            anyhow::bail!(
+                "IMAP certificate pinning cannot be combined with invalid-certificate mode"
+            );
+        }
 
-        // Connect TCP
-        let tcp = TcpStream::connect(&addr).await?;
-
-        // Establish TLS using rustls
-        let certs = RootCertStore {
+        let mut roots = RootCertStore {
             roots: webpki_roots::TLS_SERVER_ROOTS.into(),
         };
+        if let Some(path) = &self.config.imap_ca_file {
+            let mut count = 0;
+            let certs = CertificateDer::pem_file_iter(path)
+                .map_err(|error| anyhow!("invalid IMAP CA file: {error}"))?;
+            for cert in certs {
+                let cert = cert.map_err(|error| anyhow!("invalid IMAP CA file: {error}"))?;
+                roots
+                    .add(cert)
+                    .map_err(|error| anyhow!("invalid IMAP CA certificate: {error}"))?;
+                count += 1;
+            }
+            if count == 0 {
+                anyhow::bail!("invalid IMAP CA file: no certificates found");
+            }
+        }
+
+        let verifier: Arc<dyn ServerCertVerifier> = if self.config.imap_accept_invalid_certs {
+            Arc::new(NoVerify)
+        } else {
+            let verifier = WebPkiServerVerifier::builder(Arc::new(roots))
+                .build()
+                .map_err(|error| anyhow!("IMAP TLS verifier setup failed: {error}"))?;
+            if let Some(path) = &self.config.imap_pinned_cert_file {
+                let mut certs = CertificateDer::pem_file_iter(path)
+                    .map_err(|error| anyhow!("invalid IMAP pinned certificate: {error}"))?;
+                let expected = certs
+                    .next()
+                    .ok_or_else(|| {
+                        anyhow!("invalid IMAP pinned certificate: no certificate found")
+                    })?
+                    .map_err(|error| anyhow!("invalid IMAP pinned certificate: {error}"))?;
+                if certs.next().is_some() {
+                    anyhow::bail!(
+                        "invalid IMAP pinned certificate: expected exactly one certificate"
+                    );
+                }
+                Arc::new(PinnedVerifier {
+                    verifier,
+                    expected: expected.as_ref().to_vec(),
+                })
+            } else {
+                verifier
+            }
+        };
+
         let config = ClientConfig::builder()
-            .with_root_certificates(certs)
+            .dangerous()
+            .with_custom_certificate_verifier(verifier)
             .with_no_client_auth();
-        let tls_stream: TlsConnector = Arc::new(config).into();
-        let sni: DnsName = self.config.imap_host.clone().try_into()?;
-        let stream = tls_stream.connect(sni.into(), tcp).await?;
-        self.login_imap(stream).await
+        Ok(Arc::new(config).into())
+    }
+
+    /// Connect to IMAP using the configured transport security and authenticate.
+    #[cfg(feature = "email")]
+    pub(super) async fn connect_imap(&self) -> Result<ImapSession> {
+        debug!(
+            "Connecting to IMAP server at {}:{}",
+            self.config.imap_host, self.config.imap_port
+        );
+        let tcp =
+            TcpStream::connect((self.config.imap_host.as_str(), self.config.imap_port)).await?;
+
+        match self.config.imap_security {
+            tinychannels_bus::config::ImapSecurity::None => {
+                self.login_imap(Box::new(tcp) as ImapTransport).await
+            }
+            tinychannels_bus::config::ImapSecurity::Tls => {
+                let stream = self
+                    .imap_tls_connector()?
+                    .connect(
+                        ServerName::try_from(self.config.imap_host.clone())
+                            .map_err(|_| anyhow!("invalid IMAP server name"))?,
+                        tcp,
+                    )
+                    .await?;
+                self.login_imap(Box::new(stream) as ImapTransport).await
+            }
+            tinychannels_bus::config::ImapSecurity::StartTls => {
+                let mut client = async_imap::Client::new(tcp);
+                client
+                    .read_response()
+                    .await?
+                    .ok_or_else(|| anyhow!("IMAP server closed before greeting"))?;
+                client.run_command_and_check_ok("STARTTLS", None).await?;
+                let tcp = client.into_inner();
+                let stream = self
+                    .imap_tls_connector()?
+                    .connect(
+                        ServerName::try_from(self.config.imap_host.clone())
+                            .map_err(|_| anyhow!("invalid IMAP server name"))?,
+                        tcp,
+                    )
+                    .await?;
+                self.login_imap(Box::new(stream) as ImapTransport).await
+            }
+        }
     }
 
     /// Log in over an already-connected stream.

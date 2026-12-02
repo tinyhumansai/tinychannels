@@ -3,6 +3,7 @@
 use crate::relay::{DEFAULT_UPGRADE_TTL_SECONDS, RelayReconnectPolicy, RelayTransportTimeouts};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
@@ -196,6 +197,15 @@ pub struct SignalConfig {
 }
 
 /// Email channel configuration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum ImapSecurity {
+    #[default]
+    Tls,
+    StartTls,
+    None,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct EmailConfig {
     /// IMAP server hostname.
@@ -203,6 +213,18 @@ pub struct EmailConfig {
     /// IMAP server port (default: 993 for TLS).
     #[serde(default = "default_imap_port")]
     pub imap_port: u16,
+    /// IMAP transport security (default: implicit TLS).
+    #[serde(default)]
+    pub imap_security: ImapSecurity,
+    /// Optional additional CA certificate bundle for IMAP.
+    #[serde(default)]
+    pub imap_ca_file: Option<PathBuf>,
+    /// Optional pinned IMAP leaf certificate.
+    #[serde(default)]
+    pub imap_pinned_cert_file: Option<PathBuf>,
+    /// Explicitly disable IMAP certificate validation (default: false).
+    #[serde(default)]
+    pub imap_accept_invalid_certs: bool,
     /// IMAP folder to poll (default: INBOX).
     #[serde(default = "default_imap_folder")]
     pub imap_folder: String,
@@ -253,6 +275,10 @@ impl Default for EmailConfig {
         Self {
             imap_host: String::new(),
             imap_port: default_imap_port(),
+            imap_security: ImapSecurity::default(),
+            imap_ca_file: None,
+            imap_pinned_cert_file: None,
+            imap_accept_invalid_certs: false,
             imap_folder: default_imap_folder(),
             smtp_host: String::new(),
             smtp_port: default_smtp_port(),
