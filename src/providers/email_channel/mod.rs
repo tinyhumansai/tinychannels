@@ -23,10 +23,6 @@ use futures::TryStreamExt;
 #[cfg(any(test, debug_assertions))]
 use mail_parser::MessageParser;
 #[cfg(feature = "email")]
-use rustls::{ClientConfig, RootCertStore};
-#[cfg(feature = "email")]
-use rustls_pki_types::DnsName;
-#[cfg(feature = "email")]
 use sha2::Digest;
 #[cfg(feature = "email")]
 use std::collections::HashSet;
@@ -54,9 +50,6 @@ use tokio::sync::watch;
 #[cfg(all(test, feature = "email"))]
 use tokio::time::timeout;
 #[cfg(feature = "email")]
-#[cfg(feature = "email")]
-use tokio_rustls::TlsConnector;
-#[cfg(feature = "email")]
 use tokio_rustls::client::TlsStream;
 #[cfg(feature = "email")]
 use tracing::{debug, error, warn};
@@ -82,7 +75,9 @@ use crate::providers::native::HostPorts as NativeState;
 use crate::traits::ChannelMessage;
 
 #[cfg(feature = "email")]
-type ImapSession = Session<TlsStream<TcpStream>>;
+type ImapTransport = tokio::io::Either<TcpStream, TlsStream<TcpStream>>;
+#[cfg(feature = "email")]
+type ImapSession = Session<ImapTransport>;
 
 /// The bounds `async-imap` (runtime-tokio) needs of a connected stream, so the
 /// IMAP exchange after the TLS handshake is testable over plain TCP.

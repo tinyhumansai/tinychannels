@@ -1,4 +1,5 @@
 use super::*;
+use crate::config::ImapSecurity;
 use serde_json::json;
 
 fn creds(v: Value) -> serde_json::Map<String, Value> {
@@ -15,6 +16,10 @@ fn build_email_config_applies_defaults() {
     }));
     let cfg = build_email_config(&c, None).expect("should build");
     assert_eq!(cfg.imap_port, 993);
+    assert_eq!(cfg.imap_security, ImapSecurity::Tls);
+    assert_eq!(cfg.imap_ca_file, None);
+    assert_eq!(cfg.imap_pinned_cert_file, None);
+    assert!(!cfg.imap_accept_invalid_certs);
     assert_eq!(cfg.smtp_port, 465);
     assert!(cfg.smtp_tls);
     assert_eq!(cfg.imap_folder, "INBOX");
@@ -30,6 +35,10 @@ fn build_email_config_honors_explicit_values() {
     let c = creds(json!({
         "imap_host": "mail.self.host",
         "imap_port": "1993",
+        "imap_security": "starttls",
+        "imap_ca_file": "certs/bridge-ca.pem",
+        "imap_pinned_cert_file": "certs/bridge-leaf.pem",
+        "imap_accept_invalid_certs": true,
         "imap_folder": "Archive",
         "smtp_host": "mail.self.host",
         "smtp_port": "2465",
@@ -41,6 +50,16 @@ fn build_email_config_honors_explicit_values() {
     }));
     let cfg = build_email_config(&c, None).expect("should build");
     assert_eq!(cfg.imap_port, 1993);
+    assert_eq!(cfg.imap_security, ImapSecurity::StartTls);
+    assert_eq!(
+        cfg.imap_ca_file.as_deref(),
+        Some(std::path::Path::new("certs/bridge-ca.pem"))
+    );
+    assert_eq!(
+        cfg.imap_pinned_cert_file.as_deref(),
+        Some(std::path::Path::new("certs/bridge-leaf.pem"))
+    );
+    assert!(cfg.imap_accept_invalid_certs);
     assert_eq!(cfg.smtp_port, 2465);
     assert!(!cfg.smtp_tls);
     assert_eq!(cfg.imap_folder, "Archive");
@@ -50,6 +69,97 @@ fn build_email_config_honors_explicit_values() {
         cfg.allowed_senders,
         vec!["@team.com".to_string(), "boss@corp.com".to_string()]
     );
+}
+
+#[test]
+fn build_email_config_rejects_invalid_imap_security() {
+    for value in [
+        json!("ssl"),
+        json!(false),
+        json!(123),
+        json!(null),
+        json!([]),
+        json!({}),
+        json!(""),
+    ] {
+        let c = creds(json!({
+            "imap_host": "h",
+            "smtp_host": "h",
+            "username": "u",
+            "password": "p",
+            "imap_security": value,
+        }));
+        let err = build_email_config(&c, None).expect_err("invalid security must be rejected");
+        assert!(err.contains("imap_security"), "{err}");
+    }
+}
+
+#[test]
+fn build_email_config_rejects_invalid_imap_certificate_flag() {
+    let mut valid = creds(json!({
+        "imap_host": "h",
+        "smtp_host": "h",
+        "username": "u",
+        "password": "p",
+        "imap_accept_invalid_certs": false,
+    }));
+    let cfg = build_email_config(&valid, None).expect("false must be accepted");
+    assert!(!cfg.imap_accept_invalid_certs);
+
+    valid.insert("imap_accept_invalid_certs".into(), Value::Bool(true));
+    let cfg = build_email_config(&valid, None).expect("true must be accepted");
+    assert!(cfg.imap_accept_invalid_certs);
+
+    for value in [
+        json!("true"),
+        json!("false"),
+        json!(1),
+        json!(0),
+        json!(null),
+        json!([]),
+        json!({}),
+    ] {
+        let c = creds(json!({
+            "imap_host": "h",
+            "smtp_host": "h",
+            "username": "u",
+            "password": "p",
+            "imap_accept_invalid_certs": value,
+        }));
+        let err = build_email_config(&c, None).expect_err("invalid flag must be rejected");
+        assert!(err.contains("imap_accept_invalid_certs"), "{err}");
+    }
+}
+
+#[test]
+fn imap_security_serializes_as_lowercase() {
+    assert_eq!(serde_json::to_value(ImapSecurity::Tls).unwrap(), "tls");
+    assert_eq!(
+        serde_json::to_value(ImapSecurity::StartTls).unwrap(),
+        "starttls"
+    );
+    assert_eq!(serde_json::to_value(ImapSecurity::None).unwrap(), "none");
+}
+
+#[test]
+fn build_email_config_accepts_each_imap_security_value() {
+    for (value, expected) in [
+        ("tls", ImapSecurity::Tls),
+        ("starttls", ImapSecurity::StartTls),
+        ("none", ImapSecurity::None),
+    ] {
+        let c = creds(json!({
+            "imap_host": "h",
+            "smtp_host": "h",
+            "username": "u",
+            "password": "p",
+            "imap_security": value,
+        }));
+        assert_eq!(
+            build_email_config(&c, None).unwrap().imap_security,
+            expected
+        );
+    }
 }
 
 #[test]
