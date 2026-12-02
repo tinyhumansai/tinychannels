@@ -1662,13 +1662,20 @@ async fn tls_failure_never_falls_back_to_plaintext() {
         let (mut socket, _) = listener.accept().await.unwrap();
         let mut first_byte = [0; 1];
         socket.read_exact(&mut first_byte).await.unwrap();
-        first_byte[0]
+        socket.shutdown().await.unwrap();
+        (first_byte[0], first_byte.to_vec())
     });
     let mut channel = imap_channel(&["*"], 30);
     channel.config.imap_port = port;
     channel.config.imap_security = ImapSecurity::Tls;
     assert!(channel.connect_imap().await.is_err());
-    assert_eq!(server.await.unwrap(), 22, "client must start TLS");
+    let (first_byte, transcript) = server.await.unwrap();
+    assert_eq!(first_byte, 22, "client must start TLS");
+    assert!(
+        !transcript
+            .windows(b" LOGIN ".len())
+            .any(|window| window == b" LOGIN ")
+    );
 }
 
 /// `listen` keeps reconnecting while the server keeps failing the TLS
