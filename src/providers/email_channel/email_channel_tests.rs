@@ -1462,6 +1462,24 @@ fn malformed_or_empty_pin_file_returns_a_clear_error() {
     }
 }
 
+#[test]
+fn pin_file_rejects_multiple_certificates() {
+    let dir = tempfile::tempdir().unwrap();
+    let pin = dir.path().join("pin.pem");
+    let cert = include_bytes!("../../../tests/fixtures/tls/cert.der");
+    write_pem(&pin, "CERTIFICATE", cert);
+    let first = std::fs::read_to_string(&pin).unwrap();
+    std::fs::write(&pin, format!("{first}{first}")).unwrap();
+
+    let mut channel = imap_channel(&["*"], 30);
+    channel.config.imap_pinned_cert_file = Some(pin);
+    let error = channel.imap_tls_connector().err().unwrap().to_string();
+    assert!(
+        error.contains("expected exactly one certificate"),
+        "{error}"
+    );
+}
+
 #[tokio::test]
 async fn accepting_invalid_certs_is_explicit() {
     let (port, server) = tls_imap_server().await;
@@ -1588,6 +1606,26 @@ async fn starttls_failure_returns_without_plaintext_login() {
             .iter()
             .all(|line| !line.contains(" LOGIN "))
     );
+}
+
+#[tokio::test]
+async fn starttls_requires_an_imap_greeting() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        drop(socket);
+    });
+
+    let mut channel = imap_channel(&["*"], 30);
+    channel.config.imap_port = port;
+    channel.config.imap_security = ImapSecurity::StartTls;
+    let error = match channel.connect_imap().await {
+        Ok(_) => panic!("STARTTLS must require an IMAP greeting"),
+        Err(error) => error.to_string(),
+    };
+    assert!(error.contains("closed before greeting"), "{error}");
+    server.await.unwrap();
 }
 
 #[tokio::test]
