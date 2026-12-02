@@ -6,7 +6,7 @@ use base64::Engine;
 use rustls_pki_types::ServerName;
 use tinychannels_bus::SendMessage;
 use tinychannels_bus::config::ImapSecurity;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Notify;
 
@@ -491,6 +491,10 @@ fn channel_with_allowlist(allowlist: Vec<String>) -> EmailChannel {
     let cfg = EmailConfig {
         imap_host: "imap.x".into(),
         imap_port: 993,
+        imap_security: ImapSecurity::Tls,
+        imap_ca_file: None,
+        imap_pinned_cert_file: None,
+        imap_accept_invalid_certs: false,
         imap_folder: "INBOX".into(),
         smtp_host: "smtp.x".into(),
         smtp_port: 465,
@@ -673,8 +677,6 @@ async fn channel_send_delivers_over_the_async_transport() {
 // ── IMAP receive path against a scripted plaintext server ──────
 
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::TcpListener;
 
 const ALICE: &[u8] = b"From: Alice <alice@example.com>\r\nSubject: Hi\r\nMessage-ID: <a1@example.com>\r\nDate: Tue, 2 Jan 2024 03:04:05 +0000\r\n\r\nHello world\r\n";
 const MALLORY: &[u8] =
@@ -1333,7 +1335,9 @@ async fn tls_imap_server() -> (u16, tokio::task::JoinHandle<Vec<String>>) {
             .await
             .unwrap();
         let mut seen = Vec::new();
-        while let Ok(Some(line)) = reader.next_line().await {
+        let mut raw_line = String::new();
+        while reader.read_line(&mut raw_line).await.unwrap_or(0) > 0 {
+            let line = raw_line.trim_end().to_owned();
             seen.push(line.clone());
             let (tag, command) = line.split_once(' ').unwrap_or((line.as_str(), ""));
             if command.to_ascii_uppercase().starts_with("LOGIN") {
@@ -1344,6 +1348,7 @@ async fn tls_imap_server() -> (u16, tokio::task::JoinHandle<Vec<String>>) {
                     .unwrap();
                 break;
             }
+            raw_line.clear();
         }
         seen
     });
@@ -1360,7 +1365,7 @@ async fn tls_login(channel: &EmailChannel, port: u16, server_name: &str) -> Resu
             tcp,
         )
         .await?;
-    channel.login_imap(tokio::io::Either::Right(stream)).await
+    channel.login_imap(Box::new(stream) as ImapTransport).await
 }
 
 #[tokio::test]
@@ -1515,7 +1520,9 @@ async fn starttls_upgrades_before_login_on_the_same_connection() {
             .write_all(b"* OK fake ready\r\n")
             .await
             .unwrap();
-        let starttls = reader.next_line().await.unwrap().unwrap();
+        let mut line = String::new();
+        reader.read_line(&mut line).await.unwrap();
+        let starttls = line.trim_end().to_owned();
         assert!(starttls.ends_with(" STARTTLS"), "{starttls}");
         let tag = starttls.split_whitespace().next().unwrap();
         reader
@@ -1526,7 +1533,9 @@ async fn starttls_upgrades_before_login_on_the_same_connection() {
         let socket = reader.into_inner();
         let stream = acceptor.accept(socket).await.unwrap();
         let mut reader = BufReader::new(stream);
-        let login = reader.next_line().await.unwrap().unwrap();
+        line.clear();
+        reader.read_line(&mut line).await.unwrap();
+        let login = line.trim_end().to_owned();
         assert!(login.contains(" LOGIN "), "{login}");
         let tag = login.split_whitespace().next().unwrap();
         reader
@@ -1610,6 +1619,18 @@ async fn reconnect_preserves_starttls_mode() {
                 .write_all(format!("{tag} NO STARTTLS unavailable\r\n").as_bytes())
                 .await
                 .unwrap();
+            let mut remaining = Vec::new();
+            lines
+                .into_inner()
+                .read_to_end(&mut remaining)
+                .await
+                .unwrap();
+            if remaining
+                .windows(b" LOGIN ".len())
+                .any(|window| window == b" LOGIN ")
+            {
+                commands.push(" LOGIN ".to_string());
+            }
         }
         commands
     });
@@ -1635,13 +1656,19 @@ async fn reconnect_preserves_starttls_mode() {
 
 #[tokio::test]
 async fn tls_failure_never_falls_back_to_plaintext() {
-    let (port, server) = fake_imap(vec![ConnScript::default()]).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut first_byte = [0; 1];
+        socket.read_exact(&mut first_byte).await.unwrap();
+        first_byte[0]
+    });
     let mut channel = imap_channel(&["*"], 30);
     channel.config.imap_port = port;
     channel.config.imap_security = ImapSecurity::Tls;
     assert!(channel.connect_imap().await.is_err());
-    let commands = server.await.unwrap().remove(0).join("\n");
-    assert!(!commands.contains("LOGIN"), "{commands}");
+    assert_eq!(server.await.unwrap(), 22, "client must start TLS");
 }
 
 /// `listen` keeps reconnecting while the server keeps failing the TLS
@@ -1674,6 +1701,10 @@ async fn listen_retries_a_failing_server() {
 async fn an_ip_literal_imap_host_fails_before_tls() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        drop(socket);
+    });
     let mut channel = imap_channel(&["*"], 30);
     // The fake server speaks plaintext, so the default TLS handshake must fail;
     // the separate ServerName test covers IP-literal parsing.
@@ -1682,7 +1713,7 @@ async fn an_ip_literal_imap_host_fails_before_tls() {
         .await
         .expect("fails without waiting on a handshake");
     assert!(result.is_err());
-    drop(listener);
+    server.await.unwrap();
 }
 
 // ── message text extraction ────────────────────────────────────

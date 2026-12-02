@@ -3,7 +3,7 @@
 //! legacy channel as the fallback for text.
 
 use super::native::{EMAIL_MAX_FILE_BYTES, EMAIL_MAX_VOICE_BYTES, bare_id};
-use super::{EmailChannel, ImapSession, ImapStream, ParsedEmail};
+use super::{EmailChannel, ImapSession, ImapStream, ImapTransport, ParsedEmail};
 #[cfg(test)]
 use crate::providers::native::inbound::publish;
 use crate::providers::native::inbound::{
@@ -377,7 +377,7 @@ impl EmailChannel {
         "(no readable content)".to_string()
     }
 
-    fn imap_tls_connector(&self) -> Result<tokio_rustls::TlsConnector> {
+    pub(super) fn imap_tls_connector(&self) -> Result<tokio_rustls::TlsConnector> {
         if self.config.imap_accept_invalid_certs && self.config.imap_pinned_cert_file.is_some() {
             anyhow::bail!(
                 "IMAP certificate pinning cannot be combined with invalid-certificate mode"
@@ -451,7 +451,7 @@ impl EmailChannel {
 
         match self.config.imap_security {
             tinychannels_bus::config::ImapSecurity::None => {
-                self.login_imap(tokio::io::Either::Left(tcp)).await
+                self.login_imap(Box::new(tcp) as ImapTransport).await
             }
             tinychannels_bus::config::ImapSecurity::Tls => {
                 let stream = self
@@ -462,7 +462,7 @@ impl EmailChannel {
                         tcp,
                     )
                     .await?;
-                self.login_imap(tokio::io::Either::Right(stream)).await
+                self.login_imap(Box::new(stream) as ImapTransport).await
             }
             tinychannels_bus::config::ImapSecurity::StartTls => {
                 let mut client = async_imap::Client::new(tcp);
@@ -480,7 +480,7 @@ impl EmailChannel {
                         tcp,
                     )
                     .await?;
-                self.login_imap(tokio::io::Either::Right(stream)).await
+                self.login_imap(Box::new(stream) as ImapTransport).await
             }
         }
     }

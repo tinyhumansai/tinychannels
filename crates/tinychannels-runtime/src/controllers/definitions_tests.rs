@@ -649,6 +649,7 @@ fn email_definition_field_shape_matches_email_config() {
     assert_eq!(imap_security.field_type, "select");
     let options = imap_security
         .options
+        .as_ref()
         .expect("select options must be present");
     assert_eq!(
         options
