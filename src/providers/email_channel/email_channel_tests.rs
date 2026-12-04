@@ -72,6 +72,7 @@ fn email_config_custom() {
         from_address: "bot@example.com".to_string(),
         idle_timeout_secs: 1200,
         allowed_senders: vec!["allowed@example.com".to_string()],
+        trusted_authserv_id: None,
     };
     assert_eq!(config.imap_host, "imap.example.com");
     assert_eq!(config.imap_folder, "Archive");
@@ -92,6 +93,7 @@ fn email_config_clone() {
         from_address: "bot@test.com".to_string(),
         idle_timeout_secs: 1740,
         allowed_senders: vec!["*".to_string()],
+        trusted_authserv_id: None,
     };
     let cloned = config.clone();
     assert_eq!(cloned.imap_host, config.imap_host);
@@ -373,6 +375,7 @@ fn email_config_serialize_deserialize() {
         from_address: "bot@example.com".to_string(),
         idle_timeout_secs: 1740,
         allowed_senders: vec!["allowed@example.com".to_string()],
+        trusted_authserv_id: None,
     };
 
     let json = serde_json::to_string(&config).unwrap();
@@ -463,6 +466,7 @@ fn channel_with_allowlist(allowlist: Vec<String>) -> EmailChannel {
         from_address: "me@x".into(),
         idle_timeout_secs: 300,
         allowed_senders: allowlist,
+        trusted_authserv_id: None,
     };
     EmailChannel::new(cfg)
 }
@@ -639,14 +643,15 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 
-const ALICE: &[u8] = b"From: Alice <alice@example.com>\r\nSubject: Hi\r\nMessage-ID: <a1@example.com>\r\nDate: Tue, 2 Jan 2024 03:04:05 +0000\r\n\r\nHello world\r\n";
+const ALICE: &[u8] = b"Authentication-Results: mx.test; dmarc=pass header.from=example.com\r\nFrom: Alice <alice@example.com>\r\nSubject: Hi\r\nMessage-ID: <a1@example.com>\r\nDate: Tue, 2 Jan 2024 03:04:05 +0000\r\n\r\nHello world\r\n";
 const MALLORY: &[u8] =
     b"From: mallory@evil.test\r\nSubject: Spam\r\nMessage-ID: <m1@evil.test>\r\n\r\nBuy now\r\n";
-const ALICE_AGAIN: &[u8] = b"From: alice@example.com\r\nSubject: Hi again\r\nMessage-ID: <a1@example.com>\r\n\r\nSame id\r\n";
+const ALICE_AGAIN: &[u8] = b"Authentication-Results: mx.test; dmarc=pass header.from=example.com\r\nFrom: alice@example.com\r\nSubject: Hi again\r\nMessage-ID: <a1@example.com>\r\n\r\nSame id\r\n";
 const ALICE_NO_MESSAGE_ID: &[u8] =
-    b"From: alice@example.com\r\nSubject: No Message-ID\r\n\r\nStable by UID\r\n";
-const BOB_HTML: &[u8] = b"From: bob@example.com\r\nSubject: Html\r\nContent-Type: text/html\r\n\r\n<p>Hello <b>Bob</b></p>\r\n";
-const BAD_DATE: &[u8] = b"From: carol@example.com\r\nSubject: Odd date\r\nMessage-ID: <c1@example.com>\r\nDate: Sat, 31 Feb 2024 10:00:00 +0000\r\n\r\nWhen?\r\n";
+    b"Authentication-Results: mx.test; dmarc=pass header.from=example.com\r\nFrom: alice@example.com\r\nSubject: No Message-ID\r\n\r\nStable by UID\r\n";
+const BOB_HTML: &[u8] = b"Authentication-Results: mx.test; dmarc=pass header.from=example.com\r\nFrom: bob@example.com\r\nSubject: Html\r\nContent-Type: text/html\r\n\r\n<p>Hello <b>Bob</b></p>\r\n";
+const FORGED_ALICE: &[u8] = b"Authentication-Results: mx.other.test; dmarc=pass header.from=example.com\r\nFrom: alice@example.com\r\nSubject: Hi\r\nMessage-ID: <f1@example.com>\r\n\r\nTrust me\r\n";
+const BAD_DATE: &[u8] = b"Authentication-Results: mx.test; dmarc=pass header.from=example.com\r\nFrom: carol@example.com\r\nSubject: Odd date\r\nMessage-ID: <c1@example.com>\r\nDate: Sat, 31 Feb 2024 10:00:00 +0000\r\n\r\nWhen?\r\n";
 
 /// What the fake server does after answering one `IDLE` with `+ idling`.
 #[derive(Clone, Copy, Debug)]
@@ -794,6 +799,7 @@ fn imap_channel(allowed: &[&str], idle_timeout_secs: u64) -> EmailChannel {
         password: "pw".to_string(),
         idle_timeout_secs,
         allowed_senders: allowed.iter().map(|s| s.to_string()).collect(),
+        trusted_authserv_id: Some("mx.test".to_string()),
         ..Default::default()
     });
     channel.reconnect_backoff = Duration::from_millis(1);
@@ -1022,6 +1028,42 @@ async fn processing_stops_when_the_receiver_is_gone() {
     let _ = session.logout().await;
     let transcripts = server.await.unwrap();
     assert!(!transcripts[0].iter().any(|l| l.contains("UID STORE")));
+}
+
+async fn refused_by(channel: &EmailChannel, raw: &'static [u8]) {
+    let (port, server) = fake_imap(vec![ConnScript {
+        searches: vec![vec![(1, raw)]],
+        ..Default::default()
+    }])
+    .await;
+    let (tx, mut rx) = mpsc::channel(8);
+    let mut session = plain_session(channel, port).await.unwrap();
+    session.select("INBOX").await.unwrap();
+    channel.process_unseen(&mut session, &tx).await.unwrap();
+    assert!(rx.try_recv().is_err(), "the mail must not be delivered");
+    let _ = session.logout().await;
+    let transcripts = server.await.unwrap();
+    assert!(
+        transcripts[0]
+            .iter()
+            .any(|l| l.contains("UID STORE 1 +FLAGS (\\Seen)"))
+    );
+}
+
+/// An allowlisted From address is not taken on its own word: without the
+/// trusted server's verdict the mail is refused and marked seen.
+#[tokio::test]
+async fn an_allowlisted_from_without_server_authentication_is_refused() {
+    refused_by(&imap_channel(&["@example.com"], 30), FORGED_ALICE).await;
+}
+
+/// Without a trusted authserv-id no verdict can be read, so a non-wildcard
+/// allowlist admits no one.
+#[tokio::test]
+async fn an_allowlist_without_a_trusted_mail_server_admits_no_one() {
+    let mut channel = imap_channel(&["@example.com"], 30);
+    channel.config.trusted_authserv_id = None;
+    refused_by(&channel, ALICE).await;
 }
 
 /// An empty mailbox fetches nothing and marks nothing.

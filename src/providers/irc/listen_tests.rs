@@ -526,13 +526,16 @@ async fn public_adapter_start_owns_typed_listener_until_stop_joins_it() {
         result = &mut start => panic!("IRC adapter start returned before accepting a peer: {result:?}"),
         peer = Peer::accept(&listener, &acceptor) => peer,
     };
+    peer.expect("CAP REQ :account-tag").await;
     peer.expect("NICK bot").await;
     peer.expect("USER botuser 0 * :OpenHuman").await;
+    peer.say(":srv CAP * ACK :account-tag").await;
+    peer.expect("CAP END").await;
     peer.say(":srv 001 bot :Welcome").await;
     peer.expect("JOIN #ops").await;
 
     peer.say(":mallory!m@host PRIVMSG #ops :denied").await;
-    peer.say(":alice!a@host PRIVMSG #ops :hello native listener")
+    peer.say("@account=alice :alice!a@host PRIVMSG #ops :hello native listener")
         .await;
     let ingress = tokio::time::timeout(GUARD, rx.recv())
         .await
@@ -591,11 +594,14 @@ async fn public_adapter_cleans_up_after_sink_failure_and_can_restart() {
         result = &mut start => panic!("IRC start returned before accepting a peer: {result:?}"),
         peer = Peer::accept(&listener, &acceptor) => peer,
     };
+    peer.expect("CAP REQ :account-tag").await;
     peer.expect("NICK bot").await;
     peer.expect("USER botuser 0 * :OpenHuman").await;
+    peer.say(":srv CAP * ACK :account-tag").await;
+    peer.expect("CAP END").await;
     peer.say(":srv 001 bot :Welcome").await;
     peer.expect("JOIN #ops").await;
-    peer.say(":alice!a@host PRIVMSG #ops :reject this event")
+    peer.say("@account=alice :alice!a@host PRIVMSG #ops :reject this event")
         .await;
 
     let error = tokio::time::timeout(GUARD, &mut start)
@@ -625,8 +631,11 @@ async fn public_adapter_cleans_up_after_sink_failure_and_can_restart() {
         result = &mut restarted => panic!("restarted listener returned before accepting a peer: {result:?}"),
         peer = Peer::accept(&listener, &acceptor) => peer,
     };
+    peer.expect("CAP REQ :account-tag").await;
     peer.expect("NICK bot").await;
     peer.expect("USER botuser 0 * :OpenHuman").await;
+    peer.say(":srv CAP * ACK :account-tag").await;
+    peer.expect("CAP END").await;
     peer.say(":srv 001 bot :Welcome").await;
     peer.expect("JOIN #ops").await;
     crate::channel::ChannelAdapter::stop(channel.as_ref())
@@ -720,6 +729,7 @@ async fn listen_registers_authenticates_and_forwards_allowed_privmsgs() {
     });
 
     let mut peer = Peer::accept(&listener, &acceptor).await;
+    peer.expect("CAP REQ :account-tag").await;
     peer.expect("CAP REQ :sasl").await;
     peer.expect("PASS srv-pw").await;
     peer.expect("NICK bot").await;
@@ -730,6 +740,7 @@ async fn listen_registers_authenticates_and_forwards_allowed_privmsgs() {
 
     // A CAP line that does not mention SASL changes nothing.
     peer.say(":srv CAP * LS :multi-prefix").await;
+    peer.say(":srv CAP * ACK :account-tag").await;
     peer.say(":srv CAP * ACK :sasl").await;
     peer.expect("AUTHENTICATE PLAIN").await;
     peer.say("AUTHENTICATE +").await;
@@ -760,8 +771,10 @@ async fn listen_registers_authenticates_and_forwards_allowed_privmsgs() {
     peer.say(":ChanServ!s@services PRIVMSG #ops :topic").await;
     peer.say(":mallory!m@host PRIVMSG #ops :let me in").await;
     peer.say(":srv NOTICE * :unrelated").await;
-    peer.say(":Alice!a@host PRIVMSG #ops :hello channel").await;
-    peer.say(":alice!a@host PRIVMSG bot_ :hello dm").await;
+    peer.say("@account=Alice :Alice!a@host PRIVMSG #ops :hello channel")
+        .await;
+    peer.say("@account=alice :alice!a@host PRIVMSG bot_ :hello dm")
+        .await;
 
     let channel_msg = recv(&mut rx).await;
     assert_eq!(channel_msg.sender.id, "Alice");
@@ -1027,4 +1040,96 @@ async fn health_check_reports_an_unreachable_server() {
     let (listener, port) = bind().await;
     drop(listener);
     assert!(!IrcChannel::new(config(port)).health_check().await);
+}
+
+#[tokio::test]
+async fn allowlisted_users_are_matched_by_services_account_not_nick() {
+    let (listener, port) = bind().await;
+    let acceptor = acceptor(false);
+    let channel = Arc::new(IrcChannel::new(IrcChannelConfig {
+        channels: vec!["#ops".into()],
+        allowed_users: vec!["alice".into()],
+        ..config(port)
+    }));
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let sink = InboundSink(tx);
+    let listen = tokio::spawn({
+        let channel = channel.clone();
+        let sink = sink.clone();
+        async move { crate::channel::ChannelAdapter::start(channel.as_ref(), &sink).await }
+    });
+
+    let mut peer = Peer::accept(&listener, &acceptor).await;
+    peer.expect("CAP REQ :account-tag").await;
+    peer.expect("NICK bot").await;
+    peer.expect("USER botuser 0 * :OpenHuman").await;
+    peer.say(":srv CAP * ACK :account-tag").await;
+    peer.expect("CAP END").await;
+    peer.say(":srv 001 bot :Welcome").await;
+    peer.expect("JOIN #ops").await;
+
+    peer.say(":alice!a@host PRIVMSG #ops :nick only").await;
+    peer.say("@account=mallory :alice!a@host PRIVMSG #ops :other account")
+        .await;
+    peer.say("@+account=alice :alice!a@host PRIVMSG #ops :client tag")
+        .await;
+    peer.say("@time=2024-01-01T00:00:00.000Z;account=Alice :al!a@host PRIVMSG #ops :signed in")
+        .await;
+
+    let admitted = recv(&mut rx).await;
+    assert_eq!(admitted.sender.id, "al");
+    assert_eq!(admitted.text, format!("{IRC_STYLE_PREFIX}<al> signed in"));
+    assert!(
+        rx.try_recv().is_err(),
+        "unverified senders must not reach the sink"
+    );
+
+    crate::channel::ChannelAdapter::stop(channel.as_ref())
+        .await
+        .unwrap();
+    tokio::time::timeout(GUARD, listen)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn allowlisted_users_are_refused_when_the_server_cannot_tag_accounts() {
+    let (listener, port) = bind().await;
+    let acceptor = acceptor(false);
+    let channel = Arc::new(IrcChannel::new(IrcChannelConfig {
+        channels: vec!["#ops".into()],
+        allowed_users: vec!["alice".into()],
+        ..config(port)
+    }));
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let sink = InboundSink(tx);
+    let listen = tokio::spawn({
+        let channel = channel.clone();
+        let sink = sink.clone();
+        async move { crate::channel::ChannelAdapter::start(channel.as_ref(), &sink).await }
+    });
+
+    let mut peer = Peer::accept(&listener, &acceptor).await;
+    peer.expect("CAP REQ :account-tag").await;
+    peer.expect("NICK bot").await;
+    peer.expect("USER botuser 0 * :OpenHuman").await;
+    peer.say(":srv CAP * NAK :account-tag").await;
+    peer.expect("CAP END").await;
+    peer.say(":srv 001 bot :Welcome").await;
+    peer.expect("JOIN #ops").await;
+    peer.say(":alice!a@host PRIVMSG #ops :hello").await;
+    peer.say("PING :after").await;
+    peer.expect("PONG :after").await;
+    assert!(rx.try_recv().is_err());
+
+    crate::channel::ChannelAdapter::stop(channel.as_ref())
+        .await
+        .unwrap();
+    tokio::time::timeout(GUARD, listen)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
 }

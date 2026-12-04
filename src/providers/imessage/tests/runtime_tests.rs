@@ -291,7 +291,7 @@ async fn listen_survives_failing_polls() {
                 ROWID INTEGER PRIMARY KEY, guid TEXT, handle_id INTEGER, text TEXT,
                 is_from_me INTEGER DEFAULT 0, date INTEGER, is_audio_message INTEGER DEFAULT 0,
                 associated_message_guid TEXT, associated_message_type INTEGER DEFAULT 0,
-                date_read INTEGER DEFAULT 0
+                date_read INTEGER DEFAULT 0, service TEXT DEFAULT 'iMessage'
             );",
         )
         .unwrap();

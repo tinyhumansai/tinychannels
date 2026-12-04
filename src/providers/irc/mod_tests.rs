@@ -197,8 +197,8 @@ fn split_only_newlines() {
 fn wildcard_allows_anyone() {
     let ch = make_channel();
     // Default make_channel has wildcard
-    assert!(ch.is_user_allowed("anyone"));
-    assert!(ch.is_user_allowed("stranger"));
+    assert!(ch.is_user_allowed(Some("anyone")));
+    assert!(ch.is_user_allowed(Some("stranger")));
 }
 
 #[test]
@@ -215,9 +215,9 @@ fn specific_user_allowed() {
         sasl_password: None,
         verify_tls: true,
     });
-    assert!(ch.is_user_allowed("alice"));
-    assert!(ch.is_user_allowed("bob"));
-    assert!(!ch.is_user_allowed("eve"));
+    assert!(ch.is_user_allowed(Some("alice")));
+    assert!(ch.is_user_allowed(Some("bob")));
+    assert!(!ch.is_user_allowed(Some("eve")));
 }
 
 #[test]
@@ -234,9 +234,9 @@ fn allowlist_case_insensitive() {
         sasl_password: None,
         verify_tls: true,
     });
-    assert!(ch.is_user_allowed("alice"));
-    assert!(ch.is_user_allowed("ALICE"));
-    assert!(ch.is_user_allowed("Alice"));
+    assert!(ch.is_user_allowed(Some("alice")));
+    assert!(ch.is_user_allowed(Some("ALICE")));
+    assert!(ch.is_user_allowed(Some("Alice")));
 }
 
 #[test]
@@ -253,7 +253,36 @@ fn empty_allowlist_denies_all() {
         sasl_password: None,
         verify_tls: true,
     });
-    assert!(!ch.is_user_allowed("anyone"));
+    assert!(!ch.is_user_allowed(Some("anyone")));
+}
+
+#[test]
+fn senders_without_an_account_only_pass_a_wildcard() {
+    assert!(make_channel().is_user_allowed(None));
+    let ch = IrcChannel::new(IrcChannelConfig {
+        allowed_users: vec!["alice".into()],
+        ..make_channel_config()
+    });
+    assert!(!ch.is_user_allowed(None));
+    assert!(ch.is_user_allowed(Some("alice")));
+}
+
+#[test]
+fn parse_reads_the_account_tag_and_ignores_client_tags() {
+    let msg = IrcMessage::parse(
+        "@time=2024-01-01T00:00:00Z;account=al\\sice\\:x :nick!u@h PRIVMSG #c :hi",
+    )
+    .unwrap();
+    assert_eq!(msg.account.as_deref(), Some("al ice;x"));
+    assert_eq!(msg.nick(), Some("nick"));
+    assert_eq!(msg.command, "PRIVMSG");
+    assert_eq!(msg.params, vec!["#c", "hi"]);
+
+    let client = IrcMessage::parse("@+account=alice :nick!u@h PRIVMSG #c :hi").unwrap();
+    assert_eq!(client.account, None);
+    let empty = IrcMessage::parse("@account= :nick!u@h PRIVMSG #c :hi").unwrap();
+    assert_eq!(empty.account, None);
+    assert!(IrcMessage::parse("@account=alice").is_none());
 }
 
 // ── Constructor ─────────────────────────────────────────
@@ -391,7 +420,11 @@ fn irc_config_default_port() {
 // ── Helpers ─────────────────────────────────────────────
 
 fn make_channel() -> IrcChannel {
-    IrcChannel::new(IrcChannelConfig {
+    IrcChannel::new(make_channel_config())
+}
+
+fn make_channel_config() -> IrcChannelConfig {
+    IrcChannelConfig {
         server: "irc.example.com".into(),
         port: 6697,
         nickname: "zcbot".into(),
@@ -402,7 +435,7 @@ fn make_channel() -> IrcChannel {
         nickserv_password: None,
         sasl_password: None,
         verify_tls: true,
-    })
+    }
 }
 
 #[tokio::test]
@@ -537,4 +570,44 @@ fn split_budget_smaller_than_a_character_keeps_characters_whole() {
     // Each 'é' is two bytes; a one-byte budget cannot split it, so every
     // chunk advances forward to the next character boundary instead.
     assert_eq!(split_message("éé", 1), vec!["é", "é"]);
+}
+
+#[test]
+fn split_treats_a_bare_carriage_return_as_a_line_break() {
+    assert_eq!(
+        split_message("hello\rQUIT :bye\r\nnext", 400),
+        vec!["hello", "QUIT :bye", "next"]
+    );
+    assert_eq!(split_message("a\rb", 0), vec!["a b"]);
+    assert!(
+        split_message("one\r\rtwo\r", 400)
+            .iter()
+            .all(|chunk| !chunk.contains(['\r', '\n']))
+    );
+}
+
+#[tokio::test]
+async fn typed_send_refuses_targets_that_are_not_a_single_irc_word() {
+    use tinychannels_bus::channel::SendErrorKind;
+    use tinychannels_bus::{ChannelOutboundIntent, OutboundPayload};
+
+    let channel = make_channel();
+    for target in ["#ops\r\nQUIT", "#ops\rQUIT", "alice\nQUIT", "#ops extra"] {
+        let intent = ChannelOutboundIntent {
+            channel_id: "irc".into(),
+            conversation_id: target.into(),
+            payload: OutboundPayload::Text {
+                text: "hello".into(),
+            },
+            ..Default::default()
+        };
+        let error = crate::providers::long_tail::LongTail::send_typed_message(
+            &channel,
+            &tinychannels_bus::ChannelOutboundMessage::from_intent(&intent),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.kind, SendErrorKind::BadFormat, "{target:?}");
+        assert!(!error.sent_before_error);
+    }
 }

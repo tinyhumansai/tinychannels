@@ -570,6 +570,17 @@ impl InboundState {
             tracing::warn!("[whatsapp_web] inbound attachment exceeds its size limit; skipped");
             return Ok(None);
         }
+        let downloadable = attachment.downloadable();
+        if downloadable.static_url().is_some()
+            || !downloadable
+                .direct_path()
+                .is_some_and(|path| path.starts_with('/'))
+        {
+            tracing::warn!(
+                "[whatsapp_web] inbound attachment is not addressed on the media hosts; skipped"
+            );
+            return Ok(None);
+        }
         let bytes = client
             .download(attachment.downloadable())
             .await

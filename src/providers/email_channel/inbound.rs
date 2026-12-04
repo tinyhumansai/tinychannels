@@ -227,6 +227,44 @@ impl EmailChannel {
         })
     }
 
+    #[cfg(feature = "email")]
+    fn trusted_authserv_id(&self) -> Option<&str> {
+        self.config
+            .trusted_authserv_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+    }
+
+    /// Whether a fetched email may reach the host: its From address must be
+    /// allowlisted and, unless the allowlist is a wildcard, authenticated by
+    /// the trusted receiving server.
+    #[cfg(feature = "email")]
+    fn admits(&self, email: &ParsedEmail) -> bool {
+        if !self.is_sender_allowed(&email.sender) {
+            warn!("Blocked email from {}", email.sender);
+            return false;
+        }
+        if self.config.allowed_senders.iter().any(|a| a == "*") {
+            return true;
+        }
+        if self.trusted_authserv_id().is_none() {
+            error!(
+                "Blocked email from {}: allowed_senders needs trusted_authserv_id to authenticate senders",
+                email.sender
+            );
+            return false;
+        }
+        if !email.sender_verified {
+            warn!(
+                "Blocked email from {}: the mail server did not authenticate the sender",
+                email.sender
+            );
+            return false;
+        }
+        true
+    }
+
     /// Strip HTML tags from content (basic)
     pub fn strip_html(html: &str) -> String {
         let mut result = String::new();
@@ -355,6 +393,9 @@ impl EmailChannel {
                 && let Some(parsed) = MessageParser::default().parse(body)
             {
                 let sender = Self::extract_sender(&parsed);
+                let sender_verified = self.trusted_authserv_id().is_some_and(|authserv_id| {
+                    sender_auth::from_domain_verified(&parsed, &sender, authserv_id)
+                });
                 #[cfg(test)]
                 let subject = parsed.subject().unwrap_or("(no subject)").to_string();
                 #[cfg(test)]
@@ -407,6 +448,7 @@ impl EmailChannel {
                     _uid: uid,
                     msg_id,
                     sender,
+                    sender_verified,
                     #[cfg(test)]
                     content,
                     timestamp: ts,
@@ -667,9 +709,7 @@ impl EmailChannel {
         for email in messages {
             let uid = email._uid;
             let message_id = email.msg_id.clone();
-            // Check allowlist
-            if !self.is_sender_allowed(&email.sender) {
-                warn!("Blocked email from {}", email.sender);
+            if !self.admits(&email) {
                 self.mark_uid_seen(session, uid).await?;
                 continue;
             }
