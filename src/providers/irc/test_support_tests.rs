@@ -21,7 +21,7 @@ pub fn encode_sasl_plain_for_test(nick: &str, password: &str) -> String {
     encode_sasl_plain(nick, password)
 }
 
-pub fn is_user_allowed_for_test(allowed_users: Vec<String>, nick: &str) -> bool {
+pub fn is_user_allowed_for_test(allowed_users: Vec<String>, account: Option<&str>) -> bool {
     IrcChannel::new(IrcChannelConfig {
         server: "irc.example.test".to_string(),
         port: 6697,
@@ -34,5 +34,5 @@ pub fn is_user_allowed_for_test(allowed_users: Vec<String>, nick: &str) -> bool 
         sasl_password: None,
         verify_tls: false,
     })
-    .is_user_allowed(nick)
+    .is_user_allowed(account)
 }

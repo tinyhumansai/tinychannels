@@ -30,6 +30,8 @@ impl Drop for ListenerRegistration<'_> {
 /// A parsed IRC message.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct IrcMessage {
+    /// The services account from the IRCv3 `account` message tag.
+    pub(super) account: Option<String>,
     pub(super) prefix: Option<String>,
     pub(super) command: String,
     pub(super) params: Vec<String>,
@@ -38,12 +40,25 @@ pub(super) struct IrcMessage {
 impl IrcMessage {
     /// Parse a raw IRC line into an `IrcMessage`.
     ///
-    /// IRC format: `[:<prefix>] <command> [<params>] [:<trailing>]`
+    /// IRC format: `[@<tags>] [:<prefix>] <command> [<params>] [:<trailing>]`
     pub(super) fn parse(line: &str) -> Option<Self> {
         let line = line.trim_end_matches(['\r', '\n']);
         if line.is_empty() {
             return None;
         }
+
+        let (account, line) = match line.strip_prefix('@') {
+            Some(tagged) => {
+                let (tags, rest) = tagged.split_once(' ')?;
+                let account = tags
+                    .split(';')
+                    .find_map(|tag| tag.strip_prefix("account="))
+                    .map(unescape_tag_value)
+                    .filter(|account| !account.is_empty());
+                (account, rest.trim_start_matches(' '))
+            }
+            None => (None, line),
+        };
 
         let (prefix, rest) = if let Some(stripped) = line.strip_prefix(':') {
             let space = stripped.find(' ')?;
@@ -71,6 +86,7 @@ impl IrcMessage {
         }
 
         Some(IrcMessage {
+            account,
             prefix,
             command,
             params,
@@ -85,6 +101,27 @@ impl IrcMessage {
             if nick.is_empty() { None } else { Some(nick) }
         })
     }
+}
+
+/// Undo IRCv3 message-tag value escaping.
+fn unescape_tag_value(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    let mut chars = value.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some(':') => out.push(';'),
+            Some('s') => out.push(' '),
+            Some('r') => out.push('\r'),
+            Some('n') => out.push('\n'),
+            Some(other) => out.push(other),
+            None => {}
+        }
+    }
+    out
 }
 
 /// Encode SASL PLAIN credentials: base64(\0nick\0password).
@@ -123,13 +160,22 @@ pub(super) fn encode_sasl_plain(nick: &str, password: &str) -> String {
 }
 
 impl IrcChannel {
-    pub(super) fn is_user_allowed(&self, nick: &str) -> bool {
-        if self.allowed_users.iter().any(|u| u == "*") {
+    /// Whether a sender may reach the agent. Allowlist entries name services
+    /// accounts, so a sender the server reports no account for only passes a
+    /// wildcard allowlist.
+    pub(super) fn is_user_allowed(&self, account: Option<&str>) -> bool {
+        if self.allows_anyone() {
             return true;
         }
-        self.allowed_users
-            .iter()
-            .any(|u| u.eq_ignore_ascii_case(nick))
+        account.is_some_and(|account| {
+            self.allowed_users
+                .iter()
+                .any(|u| u.eq_ignore_ascii_case(account))
+        })
+    }
+
+    fn allows_anyone(&self) -> bool {
+        self.allowed_users.iter().any(|u| u == "*")
     }
 
     /// Create a TLS connection to the IRC server.
@@ -284,7 +330,10 @@ impl IrcChannel {
         let tls = self.connect().await?;
         let (reader, mut writer) = tokio::io::split(tls);
 
-        // --- SASL negotiation ---
+        let mut account_tag_pending = !self.allows_anyone() && !self.allowed_users.is_empty();
+        if account_tag_pending {
+            Self::send_raw(&mut writer, "CAP REQ :account-tag").await?;
+        }
         if self.sasl_password.is_some() {
             Self::send_raw(&mut writer, "CAP REQ :sasl").await?;
         }
@@ -312,6 +361,7 @@ impl IrcChannel {
         let mut line = String::new();
         let mut registered = false;
         let mut sasl_pending = self.sasl_password.is_some();
+        let mut cap_open = account_tag_pending || sasl_pending;
 
         loop {
             line.clear();
@@ -340,25 +390,33 @@ impl IrcChannel {
                     }
                 }
 
-                // CAP responses for SASL
-                "CAP" => {
-                    if sasl_pending && msg.params.iter().any(|p| p.contains("sasl")) {
-                        if msg.params.iter().any(|p| p.contains("ACK")) {
-                            // CAP * ACK :sasl — server accepted, start SASL auth
-                            let mut guard = self.writer.lock().await;
-                            if let Some(ref mut w) = *guard {
-                                Self::send_raw(w, "AUTHENTICATE PLAIN").await?;
+                "CAP" if matches!(msg.params.get(1).map(String::as_str), Some("ACK" | "NAK")) => {
+                    let acked = msg.params[1] == "ACK";
+                    let caps = msg.params.last().map_or("", String::as_str);
+                    for cap in caps.split_whitespace() {
+                        match cap {
+                            "account-tag" if account_tag_pending => {
+                                account_tag_pending = false;
+                                if !acked {
+                                    tracing::error!(
+                                        "IRC server does not support account-tag; allowlisted users cannot be identified and will be refused"
+                                    );
+                                }
                             }
-                        } else if msg.params.iter().any(|p| p.contains("NAK")) {
-                            // CAP * NAK :sasl — server rejected SASL, proceed without it
-                            tracing::warn!(
-                                "IRC server does not support SASL, continuing without it"
-                            );
-                            sasl_pending = false;
-                            let mut guard = self.writer.lock().await;
-                            if let Some(ref mut w) = *guard {
-                                Self::send_raw(w, "CAP END").await?;
+                            "sasl" if sasl_pending => {
+                                if acked {
+                                    let mut guard = self.writer.lock().await;
+                                    if let Some(ref mut w) = *guard {
+                                        Self::send_raw(w, "AUTHENTICATE PLAIN").await?;
+                                    }
+                                } else {
+                                    tracing::warn!(
+                                        "IRC server does not support SASL, continuing without it"
+                                    );
+                                    sasl_pending = false;
+                                }
                             }
+                            _ => {}
                         }
                     }
                 }
@@ -374,36 +432,23 @@ impl IrcChannel {
                                 Self::send_raw(w, &format!("AUTHENTICATE {encoded}")).await?;
                             }
                         } else {
-                            // SASL was requested but no password is configured; abort SASL
                             tracing::warn!(
                                 "SASL authentication requested but no SASL password is configured; aborting SASL"
                             );
                             sasl_pending = false;
-                            let mut guard = self.writer.lock().await;
-                            if let Some(ref mut w) = *guard {
-                                Self::send_raw(w, "CAP END").await?;
-                            }
                         }
                     }
                 }
 
-                // RPL_SASLSUCCESS (903) — SASL done, end CAP
+                // RPL_SASLSUCCESS (903)
                 "903" => {
                     sasl_pending = false;
-                    let mut guard = self.writer.lock().await;
-                    if let Some(ref mut w) = *guard {
-                        Self::send_raw(w, "CAP END").await?;
-                    }
                 }
 
                 // SASL failure (904, 905, 906, 907)
                 "904" | "905" | "906" | "907" => {
                     tracing::warn!("IRC SASL authentication failed ({})", msg.command);
                     sasl_pending = false;
-                    let mut guard = self.writer.lock().await;
-                    if let Some(ref mut w) = *guard {
-                        Self::send_raw(w, "CAP END").await?;
-                    }
                 }
 
                 // RPL_WELCOME — registration complete
@@ -456,7 +501,7 @@ impl IrcChannel {
                         continue;
                     }
 
-                    if !self.is_user_allowed(sender_nick) {
+                    if !self.is_user_allowed(msg.account.as_deref()) {
                         continue;
                     }
 
@@ -514,6 +559,14 @@ impl IrcChannel {
                 }
 
                 _ => {}
+            }
+
+            if cap_open && !account_tag_pending && !sasl_pending {
+                cap_open = false;
+                let mut guard = self.writer.lock().await;
+                if let Some(ref mut w) = *guard {
+                    Self::send_raw(w, "CAP END").await?;
+                }
             }
         }
     }
