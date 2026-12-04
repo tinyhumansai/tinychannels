@@ -54,7 +54,7 @@ const INBOUND_SQL: &str = "SELECT m.ROWID, m.guid, h.id, m.text, m.date, \
      (SELECT c.guid FROM chat c JOIN chat_message_join j ON j.chat_id = c.ROWID \
         WHERE j.message_id = m.ROWID AND c.style = 43 LIMIT 1) \
      FROM message m JOIN handle h ON m.handle_id = h.ROWID \
-     WHERE m.ROWID > ?1 AND m.is_from_me = 0 \
+     WHERE m.ROWID > ?1 AND m.is_from_me = 0 AND m.service = 'iMessage' \
      ORDER BY m.ROWID ASC LIMIT 20";
 
 const ATTACHMENTS_SQL: &str = "SELECT a.filename, a.mime_type, a.transfer_name, \
@@ -238,6 +238,7 @@ const NEW_MESSAGES_SQL: &str = "SELECT m.ROWID, h.id, m.text \
      JOIN handle h ON m.handle_id = h.ROWID \
      WHERE m.ROWID > ?1 \
      AND m.is_from_me = 0 \
+     AND m.service = 'iMessage' \
      AND m.text IS NOT NULL \
      ORDER BY m.ROWID ASC \
      LIMIT 20";
