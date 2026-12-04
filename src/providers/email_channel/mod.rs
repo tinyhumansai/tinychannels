@@ -69,6 +69,8 @@ mod inbound;
 #[cfg(feature = "email")]
 mod native;
 mod outbound;
+#[cfg(feature = "email")]
+mod sender_auth;
 
 #[cfg(feature = "email")]
 use crate::channel::{ChannelInboundSink, ChannelSendError};
@@ -170,6 +172,8 @@ struct ParsedEmail {
     _uid: u32,
     msg_id: String,
     sender: String,
+    /// The trusted mail server authenticated the From domain.
+    sender_verified: bool,
     #[cfg(test)]
     content: String,
     timestamp: u64,

@@ -186,6 +186,7 @@ pub(super) async fn dispatch(
         _uid: 1,
         msg_id: msg_id.to_owned(),
         sender: EmailChannel::extract_sender(&parsed),
+        sender_verified: false,
         content: format!(
             "Subject: {}\n\n{}",
             parsed.subject().unwrap_or("(no subject)"),

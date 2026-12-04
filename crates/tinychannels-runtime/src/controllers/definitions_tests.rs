@@ -145,6 +145,7 @@ from_phone = "+15550101"
             from_address: "bot@example.com".into(),
             idle_timeout_secs: 1740,
             allowed_senders: vec![],
+            trusted_authserv_id: None,
         }),
         irc: Some(IrcConfig {
             server: "irc.example".into(),
@@ -623,6 +624,7 @@ fn email_definition_field_shape_matches_email_config() {
         "from_address",
         "imap_folder",
         "allowed_senders",
+        "trusted_authserv_id",
     ] {
         let field = spec
             .fields

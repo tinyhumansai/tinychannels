@@ -226,6 +226,12 @@ pub struct EmailConfig {
     /// Allowed sender addresses/domains (empty = deny all, ["*"] = allow all).
     #[serde(default)]
     pub allowed_senders: Vec<String>,
+    /// The authserv-id the receiving mail server stamps on its
+    /// `Authentication-Results` header. A sender only matches a non-wildcard
+    /// `allowed_senders` entry when that server reports DMARC, or aligned DKIM
+    /// or SPF, as passing for the From domain; unset, such senders are refused.
+    #[serde(default)]
+    pub trusted_authserv_id: Option<String>,
 }
 
 fn default_imap_port() -> u16 {
@@ -262,6 +268,7 @@ impl Default for EmailConfig {
             from_address: String::new(),
             idle_timeout_secs: default_idle_timeout(),
             allowed_senders: Vec::new(),
+            trusted_authserv_id: None,
         }
     }
 }

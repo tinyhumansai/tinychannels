@@ -22,6 +22,7 @@ fn build_email_config_applies_defaults() {
     assert_eq!(cfg.from_address, "alice@example.com");
     // Absent allowlist defaults to allow-any so a fresh mailbox receives.
     assert_eq!(cfg.allowed_senders, vec!["*".to_string()]);
+    assert_eq!(cfg.trusted_authserv_id, None);
     assert_eq!(cfg.idle_timeout_secs, 1740);
 }
 
@@ -38,6 +39,7 @@ fn build_email_config_honors_explicit_values() {
         "password": "secret",
         "from_address": "Bob <bob@self.host>",
         "allowed_senders": "@team.com, boss@corp.com , @team.com",
+        "trusted_authserv_id": " mx.self.host ",
     }));
     let cfg = build_email_config(&c, None).expect("should build");
     assert_eq!(cfg.imap_port, 1993);
@@ -50,6 +52,7 @@ fn build_email_config_honors_explicit_values() {
         cfg.allowed_senders,
         vec!["@team.com".to_string(), "boss@corp.com".to_string()]
     );
+    assert_eq!(cfg.trusted_authserv_id.as_deref(), Some("mx.self.host"));
 }
 
 #[test]
