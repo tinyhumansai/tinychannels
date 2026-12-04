@@ -697,6 +697,44 @@ async fn attachments_are_downloaded_through_the_session_and_stored_by_the_host()
 }
 
 #[tokio::test]
+async fn attachments_addressed_outside_the_media_hosts_are_not_downloaded() {
+    let rig = rig();
+    rig.client
+        .downloads
+        .lock()
+        .insert("/v/img1".into(), png_bytes());
+    rig.client
+        .downloads
+        .lock()
+        .insert("@elsewhere.test/img".into(), png_bytes());
+    let static_url = wa::Message {
+        image_message: MessageField::some(wa::message::ImageMessage {
+            direct_path: Some("/v/img1".into()),
+            static_url: Some("https://elsewhere.test/img".into()),
+            mimetype: Some("image/png".into()),
+            caption: Some("static".into()),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    assert!(publish(&rig, &dm("s1", static_url)).await.unwrap());
+    let unrooted = image("@elsewhere.test/img", Some("unrooted"));
+    assert!(publish(&rig, &dm("s2", unrooted)).await.unwrap());
+
+    let sent = envelopes(&rig);
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent[0].text, "static");
+    assert_eq!(sent[1].text, "unrooted");
+    assert!(sent.iter().all(|envelope| envelope.media.is_empty()));
+    assert!(
+        sent.iter()
+            .flat_map(|envelope| &envelope.parts)
+            .all(|part| !matches!(part, ContentPart::Image { .. }))
+    );
+    assert!(rig.media.stored.lock().is_empty());
+}
+
+#[tokio::test]
 async fn every_other_attachment_kind_becomes_its_content_part() {
     let rig = rig();
     {
