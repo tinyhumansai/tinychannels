@@ -88,8 +88,8 @@ fn domain_of(value: &str) -> Option<String> {
 /// tokens, dropping comments, unquoting values and joining `key = value`.
 fn statements(value: &str) -> Vec<Vec<String>> {
     let mut statements = Vec::new();
-    let mut tokens: Vec<String> = Vec::new();
-    let mut token = String::new();
+    let mut tokens: Vec<Token> = Vec::new();
+    let mut token = Token::default();
     let mut depth = 0usize;
     let mut quoted = false;
     let mut chars = value.chars();
@@ -97,8 +97,8 @@ fn statements(value: &str) -> Vec<Vec<String>> {
         if quoted {
             match c {
                 '"' => quoted = false,
-                '\\' => token.extend(chars.next()),
-                _ => token.push(c),
+                '\\' => token.push_quoted(chars.next()),
+                _ => token.push_quoted(Some(c)),
             }
             continue;
         }
@@ -124,7 +124,7 @@ fn statements(value: &str) -> Vec<Vec<String>> {
                 statements.push(std::mem::take(&mut tokens));
             }
             c if c.is_whitespace() => push_token(&mut tokens, &mut token),
-            _ => token.push(c),
+            _ => token.push_bare(c),
         }
     }
     push_token(&mut tokens, &mut token);
@@ -136,21 +136,44 @@ fn statements(value: &str) -> Vec<Vec<String>> {
         .collect()
 }
 
-fn push_token(tokens: &mut Vec<String>, token: &mut String) {
-    if !token.is_empty() {
+#[derive(Default)]
+struct Token {
+    text: String,
+    awaits_value: bool,
+    starts_bare_equals: bool,
+}
+
+impl Token {
+    fn push_bare(&mut self, c: char) {
+        self.starts_bare_equals |= self.text.is_empty() && c == '=';
+        self.awaits_value = c == '=';
+        self.text.push(c);
+    }
+
+    fn push_quoted(&mut self, c: Option<char>) {
+        self.awaits_value = false;
+        self.text.extend(c);
+    }
+}
+
+fn push_token(tokens: &mut Vec<Token>, token: &mut Token) {
+    if !token.text.is_empty() {
         tokens.push(std::mem::take(token));
     }
 }
 
-fn join_assignments(tokens: Vec<String>) -> Vec<String> {
-    let mut joined: Vec<String> = Vec::new();
+fn join_assignments(tokens: Vec<Token>) -> Vec<String> {
+    let mut joined: Vec<Token> = Vec::new();
     for token in tokens {
         match joined.last_mut() {
-            Some(last) if last.ends_with('=') || token.starts_with('=') => last.push_str(&token),
+            Some(last) if last.awaits_value || token.starts_bare_equals => {
+                last.text.push_str(&token.text);
+                last.awaits_value = token.awaits_value;
+            }
             _ => joined.push(token),
         }
     }
-    joined
+    joined.into_iter().map(|t| t.text).collect()
 }
 
 #[cfg(test)]

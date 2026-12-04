@@ -95,3 +95,10 @@ fn quoted_and_commented_text_cannot_add_statements() {
         "Authentication-Results: mx.example.net; spf=fail (x; dmarc=pass header.from=example.com)\r\n"
     ));
 }
+
+#[test]
+fn a_quoted_value_ending_in_equals_does_not_absorb_the_next_property() {
+    assert!(verified(
+        "Authentication-Results: mx.example.net; dkim=pass reason=\"verified=\" header.d=example.com\r\n"
+    ));
+}
