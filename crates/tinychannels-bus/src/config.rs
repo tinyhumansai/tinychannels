@@ -440,7 +440,7 @@ fn default_yuanbao_bot_version() -> String {
 }
 
 fn default_yuanbao_dm_policy() -> String {
-    "open".into()
+    "pairing".into()
 }
 
 fn default_yuanbao_group_policy() -> String {
