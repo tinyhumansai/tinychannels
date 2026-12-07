@@ -3936,3 +3936,98 @@ async fn route_commands_cover_listings_unknown_providers_empty_models_and_oversi
     );
     service.shutdown().await.unwrap();
 }
+
+fn media_upload_begin(instance: &str) -> tinychannels_bus::MediaUploadBegin {
+    tinychannels_bus::MediaUploadBegin {
+        instance: instance.into(),
+        scope: tinychannels_bus::HostVoiceScope {
+            conversation: tinychannels_bus::ConversationRef {
+                id: "room-7".into(),
+                ..Default::default()
+            },
+            turn_id: "turn-9".into(),
+            ..Default::default()
+        },
+        kind: tinychannels_bus::MediaKind::Document,
+        content_type: "text/plain".into(),
+        file_name: None,
+        duration_ms: None,
+        codec: None,
+        byte_count: 1,
+    }
+}
+
+#[tokio::test]
+async fn media_upload_for_a_provider_that_is_not_running_is_refused() {
+    let bus = tinybus::transport::memory::MemoryBus::new();
+    tinybus::broker::Broker::new().spawn(bus.clone());
+    let connection = tinybus::Connection::connect(bus.connect().await.unwrap())
+        .await
+        .unwrap();
+    let channels = Channels::new(HostChannels::new(connection), None);
+    let error = channels
+        .begin_media_upload(media_upload_begin("absent"))
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("media provider instance is not running")
+    );
+    channels.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn media_handlers_refuse_work_once_the_module_is_shutting_down() {
+    let (sink, _received) = tokio::sync::mpsc::channel(1);
+    let (channels, _callbacks, _server) = channels_with_store(Arc::new(CaptureChannel(sink))).await;
+    channels.provider_activations.lock().await.insert(
+        "fixture".into(),
+        ProviderActivation {
+            generation: "fixture-generation".into(),
+            media_account_scope: Some("private-account-digest".into()),
+        },
+    );
+    let upload = channels
+        .begin_media_upload(media_upload_begin("fixture"))
+        .await
+        .unwrap();
+    channels.terminal.store(true, Ordering::SeqCst);
+
+    let read_handle = tinychannels_bus::MediaReadHandle("read-handle".into());
+    let refusals = [
+        channels
+            .begin_media_upload(media_upload_begin("fixture"))
+            .await
+            .map(drop),
+        channels
+            .append_media_upload_chunk(tinychannels_bus::MediaUploadChunk {
+                handle: upload.clone(),
+                sequence: 0,
+                bytes: b"x".to_vec(),
+            })
+            .await
+            .map(drop),
+        channels
+            .finish_media_upload(tinychannels_bus::MediaUploadFinish(upload.clone()))
+            .await
+            .map(drop),
+        channels
+            .abort_media_upload(tinychannels_bus::MediaUploadFinish(upload))
+            .await,
+        channels
+            .read_media_chunk(tinychannels_bus::MediaReadChunk {
+                handle: read_handle.clone(),
+                sequence: 0,
+            })
+            .await
+            .map(drop),
+        channels
+            .abort_media_read(tinychannels_bus::MediaReadFinish(read_handle))
+            .await,
+    ];
+    for refusal in refusals {
+        let error = refusal.unwrap_err().to_string();
+        assert!(error.contains("module is shutting down"), "{error}");
+    }
+}
