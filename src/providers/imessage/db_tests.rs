@@ -15,7 +15,7 @@ pub(crate) fn create_schema(conn: &Connection) {
             ROWID INTEGER PRIMARY KEY, guid TEXT, handle_id INTEGER, text TEXT,
             is_from_me INTEGER DEFAULT 0, date INTEGER, is_audio_message INTEGER DEFAULT 0,
             associated_message_guid TEXT, associated_message_type INTEGER DEFAULT 0,
-            date_read INTEGER DEFAULT 0);
+            date_read INTEGER DEFAULT 0, service TEXT DEFAULT 'iMessage');
          CREATE TABLE chat (ROWID INTEGER PRIMARY KEY, guid TEXT, style INTEGER);
          CREATE TABLE chat_message_join (chat_id INTEGER, message_id INTEGER);
          CREATE TABLE attachment (ROWID INTEGER PRIMARY KEY, filename TEXT, mime_type TEXT,
@@ -62,6 +62,25 @@ fn inbound_rows_carry_attachments_audio_and_group_chats() {
     assert_eq!(rows[1].attachments[0].bytes, 9);
     assert_eq!(inbound_since(&conn, 1).unwrap().len(), 1);
     assert!(inbound_since(&conn, 2).unwrap().is_empty());
+}
+
+#[test]
+fn only_imessage_service_rows_are_inbound() {
+    let conn = schema();
+    insert(&conn, 1, 0, Some("over imessage"));
+    insert(&conn, 2, 0, Some("over sms"));
+    insert(&conn, 3, 0, Some("over rcs"));
+    conn.execute_batch(
+        "UPDATE message SET service = 'SMS' WHERE ROWID = 2;
+         UPDATE message SET service = 'RCS' WHERE ROWID = 3;",
+    )
+    .unwrap();
+    let rows = inbound_since(&conn, 0).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].text.as_deref(), Some("over imessage"));
+    let polled = query_new_messages(&conn, 0).unwrap();
+    assert_eq!(polled.len(), 1);
+    assert_eq!(polled[0].2, "over imessage");
 }
 
 #[test]

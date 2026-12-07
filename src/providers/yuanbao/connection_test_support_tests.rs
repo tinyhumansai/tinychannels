@@ -267,5 +267,6 @@ pub(crate) fn fast_timings() -> ConnTimings {
 pub fn gateway_config(url: &str) -> YuanbaoConfig {
     let mut c = cfg();
     c.ws_domain = url.to_string();
+    c.dm_access = "open".into();
     c
 }

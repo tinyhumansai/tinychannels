@@ -119,6 +119,7 @@ pub fn build_email_config(
         from_address,
         idle_timeout_secs: existing.map_or(1740, |c| c.idle_timeout_secs),
         allowed_senders: parse_email_senders(creds.get("allowed_senders")),
+        trusted_authserv_id: optional_cred_str(creds, "trusted_authserv_id"),
     })
 }
 

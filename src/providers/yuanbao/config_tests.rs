@@ -63,3 +63,25 @@ fn plugin_version_alias_deserializes() {
     .unwrap();
     assert_eq!(strip_version_prefix(&cfg.bot_version), "9.9.9");
 }
+
+#[test]
+fn new_connections_require_pairing_for_direct_messages() {
+    assert_eq!(YuanbaoConfig::default().dm_access, "pairing");
+    let unset: YuanbaoConfig = toml::from_str(
+        r#"
+            app_key = "key"
+            app_secret = "secret"
+        "#,
+    )
+    .unwrap();
+    assert_eq!(unset.dm_access, "pairing");
+    let explicit: YuanbaoConfig = toml::from_str(
+        r#"
+            app_key = "key"
+            app_secret = "secret"
+            dm_access = "open"
+        "#,
+    )
+    .unwrap();
+    assert_eq!(explicit.dm_access, "open");
+}

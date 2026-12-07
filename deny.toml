@@ -8,6 +8,10 @@ ignore = [
     # requires that exact shim source and a crates.io parent >= 1.0.10; it
     # rejects the vulnerable bundled roots and any changed resolution.
     { id = "RUSTSEC-2026-0381", reason = "The resolved 0.26.11 crate is a re-export shim; scripts/check-webpki-roots.py proves its parent is the patched 1.x bundle." },
+    # RUSTSEC-2026-0543 marks chrono unmaintained; all versions are affected and
+    # no fixed release exists. It carries timestamps in the crate and in the
+    # IMAP and WhatsApp dependencies. Remove when those move off chrono.
+    { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained; no fixed release; shared with the IMAP and WhatsApp dependencies" },
 ]
 
 [licenses]

@@ -10,7 +10,7 @@ pub(super) const SENDER_PREFIX_RESERVE: usize = 64;
 /// remainder into garbled/invalid IRC commands.
 ///
 /// This function:
-/// 1. Splits on `\n` (and strips `\r`) so each logical line becomes its own PRIVMSG.
+/// 1. Splits on `\r`, `\n` and `\r\n` so each logical line becomes its own PRIVMSG.
 /// 2. Splits any line that exceeds `max_bytes` at a safe UTF-8 boundary.
 /// 3. Skips empty lines to avoid sending blank PRIVMSGs.
 pub(super) fn split_message(message: &str, max_bytes: usize) -> Vec<String> {
@@ -19,11 +19,7 @@ pub(super) fn split_message(message: &str, max_bytes: usize) -> Vec<String> {
     // Guard against max_bytes == 0 to prevent infinite loop
     if max_bytes == 0 {
         let mut full = String::new();
-        for l in message
-            .lines()
-            .map(|l| l.trim_end_matches('\r'))
-            .filter(|l| !l.is_empty())
-        {
+        for l in message.split(['\r', '\n']).filter(|l| !l.is_empty()) {
             if !full.is_empty() {
                 full.push(' ');
             }
@@ -37,8 +33,7 @@ pub(super) fn split_message(message: &str, max_bytes: usize) -> Vec<String> {
         return chunks;
     }
 
-    for line in message.split('\n') {
-        let line = line.trim_end_matches('\r');
+    for line in message.split(['\r', '\n']) {
         if line.is_empty() {
             continue;
         }
@@ -127,6 +122,17 @@ impl crate::providers::long_tail::LongTail for IrcChannel {
             .map_or(message.conversation_id.as_str(), |conversation| {
                 conversation.id.as_str()
             });
+
+        if recipient
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control())
+        {
+            return Err(ChannelSendError {
+                kind: SendErrorKind::BadFormat,
+                message: "conversation address is not a single IRC target".into(),
+                ..Default::default()
+            });
+        }
 
         let mut guard = self.writer.lock().await;
         let Some(writer) = guard.as_mut() else {
