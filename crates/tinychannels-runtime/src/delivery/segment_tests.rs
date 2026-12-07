@@ -270,3 +270,35 @@ fn segment_for_delivery_single_short_returns_one() {
     let r = segment_for_delivery("Quick.");
     assert_eq!(r.len(), 1);
 }
+
+#[test]
+fn long_replies_with_code_fences_stay_in_one_bubble() {
+    let text = "Here is the change you asked for, applied to the parser module:\n\n\
+                ```rust\nfn main() {}\n```\n\nRun the tests again after pulling it.";
+    assert!(text.len() >= 80);
+    assert_eq!(segment_for_delivery(text), vec![text.trim().to_string()]);
+}
+
+#[test]
+fn a_short_trailing_paragraph_merges_back_into_one_bubble() {
+    let text = "this first paragraph carries the whole answer in lowercase prose without any stops\n\nthanks";
+    assert_eq!(
+        segment_for_delivery(text),
+        vec![
+            "this first paragraph carries the whole answer in lowercase prose without any stops\n\nthanks"
+                .to_string()
+        ]
+    );
+}
+
+#[test]
+fn two_sentences_that_group_into_one_bubble_are_not_split() {
+    let text =
+        "This single opening sentence is long enough to clear the minimum split length. Thanks.";
+    assert_eq!(segment_for_delivery(text), vec![text.to_string()]);
+}
+
+#[test]
+fn empty_text_is_not_structured_content() {
+    assert!(!is_structured_content(""));
+}
