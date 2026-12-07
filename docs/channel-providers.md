@@ -97,6 +97,15 @@ The WhatsApp capability builder separately advertises typed media, voice,
 events, and edit/delete from its wired ports and configuration. These rules
 explain the conditional cells; they do not replace the runtime descriptor.
 
+## Email Sender Authentication
+
+`EmailChannel` admits an allowlisted sender only when the receiving mail server
+has vouched for the message's From domain. The check reads the topmost
+`Authentication-Results` header whose authserv-id matches the configured value,
+so the configured server must stamp every inbound message with its own header.
+The verdict covers the sending domain, not the individual mailbox: anyone able
+to send from an authenticated domain passes the domain check.
+
 ## Controller Registry
 
 The setup UI registry currently exposes definitions for:
