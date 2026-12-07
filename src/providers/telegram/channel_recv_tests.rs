@@ -1280,3 +1280,672 @@ fn normalize_incoming_content_without_mention_collapses_whitespace() {
         None
     );
 }
+
+#[tokio::test]
+async fn approval_decisions_are_logged_with_the_sender_and_chat() {
+    let (logs, _guard) = crate::tracing_test_support::capture_logs();
+    let server = mock_api().await;
+    mount_post(&server, "sendMessage", ok()).await;
+
+    let allowed = channel_for(&server, &["alice"]);
+    allowed
+        .handle_unauthorized_message(&private_text(
+            serde_json::json!({ "id": 1, "username": "alice" }),
+            "hi",
+        ))
+        .await;
+    let line = logs.line_with("message sender is allowed");
+    assert!(line.contains("sender_id=\"1\""), "{line}");
+
+    allowed.allowed_users.write().unwrap().clear();
+    allowed
+        .handle_unauthorized_message(&private_text(
+            serde_json::json!({ "id": 2, "username": "mallory" }),
+            "hi",
+        ))
+        .await;
+    assert!(logs.line_with("race-condition guard").contains("mallory"));
+
+    let pending = channel_for(&server, &[]);
+    let stranger = private_text(serde_json::json!({ "id": 8, "username": "x" }), "hello");
+    pending.handle_unauthorized_message(&stranger).await;
+    pending.handle_unauthorized_message(&stranger).await;
+    assert!(
+        logs.line_with("unauthorized user")
+            .contains("chat_id=\"777\"")
+    );
+    assert!(logs.line_with("pairing pending").contains("sender=\"8\""));
+    assert!(logs.line_with("de-bounce").contains("sender=\"8\""));
+    assert_eq!(sent_texts(&server).await.len(), 1);
+}
+
+#[tokio::test]
+async fn approvals_log_how_the_operator_was_paired_and_persisted() {
+    let (logs, _guard) = crate::tracing_test_support::capture_logs();
+    let server = mock_api().await;
+    mount_post(&server, "sendMessage", ok()).await;
+
+    let onboarding =
+        channel_for(&server, &[]).with_allowlist(Arc::new(RecordingAllowlist::default()));
+    onboarding
+        .handle_unauthorized_message(&private_text(
+            serde_json::json!({ "id": 31, "username": "owner" }),
+            "/start",
+        ))
+        .await;
+    assert!(
+        logs.line_with("/start onboarding")
+            .contains("identity=\"31\"")
+    );
+    assert!(
+        logs.line_with("runtime + persisted")
+            .contains("identity=\"31\"")
+    );
+
+    let bound = channel_for(&server, &[]);
+    let code = bound.pairing.as_ref().unwrap().pairing_code().unwrap();
+    let mut update = private_text(
+        serde_json::json!({ "id": 64, "username": "op" }),
+        &format!("/bind {code}"),
+    );
+    update["message"]["chat"]["type"] = serde_json::json!("group");
+    bound.handle_unauthorized_message(&update).await;
+    assert!(
+        logs.line_with("paired via bind code")
+            .contains("identity=\"64\"")
+    );
+
+    let failing = channel_for(&server, &[]).with_allowlist(Arc::new(RecordingAllowlist {
+        fail: true,
+        ..Default::default()
+    }));
+    failing
+        .handle_unauthorized_message(&private_text(
+            serde_json::json!({ "username": "owner" }),
+            "/start",
+        ))
+        .await;
+    assert!(
+        logs.line_with("failed to persist allowlist")
+            .contains("error=")
+    );
+    assert!(failing.is_user_allowed("owner"));
+}
+
+#[tokio::test]
+async fn update_dispatch_logs_which_parser_handled_each_shape() {
+    let (logs, _guard) = crate::tracing_test_support::capture_logs();
+    let server = mock_api().await;
+    let ch = channel_for(&server, &["alice"]);
+
+    let text = ch
+        .parse_update_message_or_voice(&private_text(
+            serde_json::json!({ "id": 9, "username": "alice" }),
+            "plain",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(text.content, "plain");
+    assert!(
+        logs.line_with("selected text parser")
+            .contains("message_id=Some(50)")
+    );
+    assert!(
+        logs.line_with("reply mapping")
+            .contains("reply_to_parent=\"none\"")
+    );
+
+    let voice = ch
+        .parse_update_message_or_voice(&voice_update("private", None, None))
+        .await
+        .unwrap();
+    assert_eq!(voice.sender, "alice");
+    assert!(
+        logs.line_with("selected voice parser")
+            .contains("update_id=Some(3)")
+    );
+    assert!(
+        logs.line_with("parse update result")
+            .contains("parsed=true")
+    );
+
+    let stranger = private_text(serde_json::json!({ "id": 4, "username": "eve" }), "hi");
+    assert!(ch.parse_update_message_or_voice(&stranger).await.is_none());
+    assert!(
+        logs.line_with("sender not in allowed_users")
+            .contains("message_len=2")
+    );
+    assert!(
+        logs.line_with("no supported text or voice payload")
+            .contains("chat_id=Some(777)")
+    );
+}
+
+#[tokio::test]
+async fn voice_download_logs_each_stage_without_leaking_the_token() {
+    let (logs, _guard) = crate::tracing_test_support::capture_logs();
+    let server = mock_api().await;
+    mount_voice_download(&server, vec![1, 2, 3]).await;
+    let ch = channel_for(&server, &["*"]);
+
+    let (bytes, file_name, file_size) = ch
+        .download_telegram_voice_file("voice-id", Some("uniq"))
+        .await
+        .unwrap();
+
+    assert_eq!(bytes, vec![1, 2, 3]);
+    assert_eq!(file_name, "v.oga");
+    assert_eq!(file_size, Some(3));
+    for stage in [
+        "requesting Telegram getFile",
+        "getFile response received",
+        "getFile result parsed",
+        "starting Telegram voice file download",
+        "voice download headers received",
+        "received voice file chunk",
+    ] {
+        assert!(logs.line_with(stage).contains("file_unique_id=\"uniq\""));
+    }
+    assert!(
+        logs.line_with("completed Telegram voice file download")
+            .contains("downloaded_bytes=3")
+    );
+    assert!(
+        logs.lines()
+            .iter()
+            .filter(|line| line.contains("[telegram"))
+            .all(|line| !line.contains(TOKEN))
+    );
+}
+
+#[tokio::test]
+async fn voice_download_failures_are_logged_with_the_token_redacted() {
+    let (logs, _guard) = crate::tracing_test_support::capture_logs();
+
+    let server = mock_api().await;
+    mount_post(
+        &server,
+        "getFile",
+        ResponseTemplate::new(401).set_body_string(format!("bad token {TOKEN}")),
+    )
+    .await;
+    download_error(&server).await;
+    assert!(
+        logs.line_with("Telegram getFile failed")
+            .contains("<redacted>")
+    );
+
+    let server = mock_api().await;
+    mount_post(
+        &server,
+        "getFile",
+        ResponseTemplate::new(200).set_body_json(serde_json::json!({ "ok": false })),
+    )
+    .await;
+    download_error(&server).await;
+    logs.line_with("getFile returned ok=false");
+
+    let server = mock_api().await;
+    mount_post(
+        &server,
+        "getFile",
+        ok_with(serde_json::json!({
+            "file_path": "a.oga", "file_size": TELEGRAM_MAX_VOICE_FILE_BYTES + 1
+        })),
+    )
+    .await;
+    download_error(&server).await;
+    logs.line_with("getFile file_size exceeds cap");
+
+    let server = mock_api().await;
+    mount_post(
+        &server,
+        "getFile",
+        ok_with(serde_json::json!({ "file_path": "voice/v.oga" })),
+    )
+    .await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(403).set_body_string(format!("denied {TOKEN}")))
+        .mount(&server)
+        .await;
+    download_error(&server).await;
+    assert!(
+        logs.line_with("Telegram voice download failed")
+            .contains("status=403")
+    );
+
+    let mut ch = TelegramChannel::new(TOKEN.into(), vec!["*".into()], false);
+    ch.api_base = oversized_file_server().await;
+    ch.download_telegram_voice_file("voice-id", None)
+        .await
+        .unwrap_err();
+    assert!(
+        logs.line_with("Content-Length exceeds cap")
+            .contains("file_unique_id=\"unknown\"")
+    );
+    assert!(
+        logs.lines()
+            .iter()
+            .filter(|line| line.contains("[telegram"))
+            .all(|line| !line.contains(TOKEN))
+    );
+}
+
+// ── typing server errors ─────────────────────────────────────────────────
+
+#[tokio::test]
+async fn typing_action_server_errors_fail_without_chat_scope_retry() {
+    for response in [
+        ResponseTemplate::new(502).set_body_string("<html>bad gateway</html>"),
+        ResponseTemplate::new(500).set_body_json(serde_json::json!({ "ok": false })),
+    ] {
+        let server = mock_api().await;
+        mount_post(&server, "sendChatAction", response).await;
+        let ch = channel_for(&server, &["*"]);
+
+        let err = ch.send_typing_action_once("100:4").await.unwrap_err();
+
+        assert!(err.is::<super::super::channel_ops::TelegramAttemptedError>());
+        assert_eq!(json_bodies(&server, "sendChatAction").await.len(), 1);
+    }
+}
+
+// ── typed media ingress ──────────────────────────────────────────────────
+
+async fn mount_media_file(server: &MockServer, file_path: &str, content_type: &str, body: Vec<u8>) {
+    mount_post(
+        server,
+        "getFile",
+        ok_with(serde_json::json!({ "file_path": file_path })),
+    )
+    .await;
+    Mock::given(method("GET"))
+        .and(path(format!("/file/bot{TOKEN}/{file_path}")))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", content_type)
+                .set_body_bytes(body),
+        )
+        .mount(server)
+        .await;
+}
+
+fn media_message(chat_type: &str, field: &str, attachment: serde_json::Value) -> serde_json::Value {
+    let mut message = serde_json::json!({
+        "message_id": 61,
+        "chat": { "id": 999, "type": chat_type },
+        "from": { "id": 9, "username": "alice" },
+    });
+    message[field] = attachment;
+    serde_json::json!({ "update_id": 4, "message": message })
+}
+
+#[tokio::test]
+async fn media_ingress_without_host_storage_fails_before_downloading() {
+    let server = mock_api().await;
+    let ch = channel_for(&server, &["alice"]);
+    let update = media_message("private", "photo", serde_json::json!([{ "file_id": "p" }]));
+    let message = ch.parse_update_message_or_voice(&update).await.unwrap();
+
+    let err = ch
+        .media_parts_for_ingress(&update, &message)
+        .await
+        .unwrap_err();
+
+    assert!(
+        err.to_string()
+            .contains("host media storage is unavailable")
+    );
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn edited_sticker_without_chat_scopes_to_reply_target_and_keeps_emoji() {
+    let server = mock_api().await;
+    mount_media_file(&server, "stickers/s.webp", "image/webp", vec![7, 7]).await;
+    let repository = RecordingMediaRepository::default();
+    let ch = channel_for(&server, &["alice"]).with_media_repository(Arc::new(repository.clone()));
+    let sticker = serde_json::json!({ "file_id": "st", "file_unique_id": "st-u", "emoji": "🔥" });
+    let mut update = media_message("supergroup", "sticker", sticker);
+    update["message"]["message_thread_id"] = serde_json::json!(5);
+    update["edited_message"] = update["message"].take();
+    update.as_object_mut().unwrap().remove("message");
+    let message = ch.parse_update_message_or_voice(&update).await.unwrap();
+    assert_eq!(message.reply_target, "999:5");
+    update["edited_message"]
+        .as_object_mut()
+        .unwrap()
+        .remove("chat");
+
+    let parts = ch.media_parts_for_ingress(&update, &message).await.unwrap();
+
+    assert!(matches!(
+        parts.as_slice(),
+        [tinychannels_bus::ContentPart::Sticker { sticker_id, emoji, media, .. }]
+            if sticker_id.as_deref() == Some("st-u")
+                && emoji.as_deref() == Some("🔥")
+                && media.content_type.as_deref() == Some("image/webp")
+    ));
+    let stored = repository.0.lock().unwrap();
+    let conversation = &stored[0].metadata.scope.conversation;
+    assert_eq!(conversation.id, "999");
+    assert_eq!(conversation.topic_id.as_deref(), Some("5"));
+    assert_eq!(
+        conversation.kind,
+        tinychannels_bus::ConversationKind::Unknown
+    );
+    assert_eq!(
+        stored[0].metadata.dedupe_key.as_deref(),
+        Some("telegram:telegram_999_61:sticker")
+    );
+}
+
+#[tokio::test]
+async fn channel_video_and_private_document_become_typed_parts() {
+    let server = mock_api().await;
+    mount_media_file(&server, "videos/v.mp4", "video/mp4", vec![1; 4]).await;
+    let repository = RecordingMediaRepository::default();
+    let ch = channel_for(&server, &["alice"]).with_media_repository(Arc::new(repository.clone()));
+    let update = media_message(
+        "channel",
+        "video",
+        serde_json::json!({ "file_id": "vid", "duration": 4, "mime_type": "video/mp4" }),
+    );
+    let message = ch.parse_update_message_or_voice(&update).await.unwrap();
+    let parts = ch.media_parts_for_ingress(&update, &message).await.unwrap();
+    assert!(matches!(
+        parts.as_slice(),
+        [tinychannels_bus::ContentPart::Video { duration_ms: Some(4000), media, .. }]
+            if media.content_type.as_deref() == Some("video/mp4")
+    ));
+
+    let server = mock_api().await;
+    mount_media_file(&server, "documents/file_3", "text/plain", b"notes".to_vec()).await;
+    let ch = channel_for(&server, &["alice"]).with_media_repository(Arc::new(repository.clone()));
+    let update = media_message(
+        "private",
+        "document",
+        serde_json::json!({ "file_id": "doc", "file_name": "notes.txt" }),
+    );
+    let message = ch.parse_update_message_or_voice(&update).await.unwrap();
+    let parts = ch.media_parts_for_ingress(&update, &message).await.unwrap();
+    assert!(matches!(
+        parts.as_slice(),
+        [tinychannels_bus::ContentPart::File { file_name, .. }]
+            if file_name.as_deref() == Some("notes.txt")
+    ));
+
+    let stored = repository.0.lock().unwrap();
+    assert_eq!(
+        stored[0].metadata.scope.conversation.kind,
+        tinychannels_bus::ConversationKind::Channel
+    );
+    assert_eq!(stored[0].metadata.duration_ms, Some(4000));
+    assert_eq!(
+        stored[1].metadata.scope.conversation.kind,
+        tinychannels_bus::ConversationKind::Dm
+    );
+    assert_eq!(stored[1].metadata.content_type, "text/plain");
+}
+
+#[tokio::test]
+async fn media_whose_download_type_contradicts_its_name_is_not_stored() {
+    let server = mock_api().await;
+    mount_media_file(&server, "documents/file_4", "image/png", vec![0x89, 0x50]).await;
+    let repository = RecordingMediaRepository::default();
+    let ch = channel_for(&server, &["alice"]).with_media_repository(Arc::new(repository.clone()));
+    let update = media_message(
+        "private",
+        "document",
+        serde_json::json!({ "file_id": "doc", "file_name": "report.pdf" }),
+    );
+    let message = ch.parse_update_message_or_voice(&update).await.unwrap();
+
+    let err = ch
+        .media_parts_for_ingress(&update, &message)
+        .await
+        .unwrap_err();
+
+    assert!(err.to_string().contains("MIME does not match"), "{err}");
+    assert!(repository.0.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn mention_only_group_drops_media_and_voice_whose_mention_has_no_content() {
+    let mut ch = TelegramChannel::new(TOKEN.into(), vec!["alice".into()], false);
+    ch.mention_only = true;
+    *ch.bot_username.lock() = Some("bot".into());
+    let mut photo = media_message(
+        "supergroup",
+        "photo",
+        serde_json::json!([{ "file_id": "p" }]),
+    );
+    photo["message"]["caption"] = serde_json::json!("@bot");
+    assert!(ch.parse_update_message_or_voice(&photo).await.is_none());
+
+    let voice = voice_update("supergroup", Some("@bot"), None);
+    assert!(ch.parse_update_message_or_voice(&voice).await.is_none());
+
+    photo["message"]["caption"] = serde_json::json!("@bot look");
+    let kept = ch.parse_update_message_or_voice(&photo).await.unwrap();
+    assert_eq!(kept.content, "@bot look");
+}
+
+// ── media download failures ─────────────────────────────────────────────
+
+#[tokio::test]
+async fn media_download_rejects_bad_get_file_answers() {
+    for (template, expected) in [
+        (
+            ResponseTemplate::new(200).set_body_string("{not json"),
+            "getFile response was invalid",
+        ),
+        (
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({ "ok": false })),
+            "rejected the media request",
+        ),
+        (
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({ "ok": true })),
+            "omitted its result",
+        ),
+        (
+            ok_with(serde_json::json!({ "file_path": "../secrets" })),
+            "invalid path",
+        ),
+        (
+            ok_with(serde_json::json!({ "file_path": "a.png", "file_size": 11 })),
+            "exceeds the configured size limit",
+        ),
+    ] {
+        let server = mock_api().await;
+        mount_post(&server, "getFile", template).await;
+        let err = channel_for(&server, &["*"])
+            .download_telegram_media_file("f", 10)
+            .await
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(err.contains(expected), "{err} (wanted {expected})");
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+
+    let mut ch = TelegramChannel::new(TOKEN.into(), vec!["*".into()], false);
+    ch.api_base = dead_base();
+    let err = ch
+        .download_telegram_media_file("f", 10)
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(err.to_string(), "Telegram getFile request failed");
+}
+
+#[tokio::test]
+async fn media_download_rejects_refused_and_empty_files() {
+    for (status, body, expected) in [
+        (404, b"gone".to_vec(), "download was rejected"),
+        (200, Vec::new(), "empty media body"),
+    ] {
+        let server = mock_api().await;
+        mount_post(
+            &server,
+            "getFile",
+            ok_with(serde_json::json!({ "file_path": "photos/p.jpg" })),
+        )
+        .await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(status).set_body_bytes(body))
+            .mount(&server)
+            .await;
+        let err = channel_for(&server, &["*"])
+            .download_telegram_media_file("f", 10)
+            .await
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(err.contains(expected), "{err} (wanted {expected})");
+        assert!(!err.contains(TOKEN), "{err}");
+    }
+}
+
+// ── voice ingress edge cases ─────────────────────────────────────────────
+
+#[derive(Clone)]
+struct BlankReferenceVoiceStore;
+
+#[async_trait::async_trait]
+impl crate::host::VoiceMediaStore for BlankReferenceVoiceStore {
+    async fn store_voice(
+        &self,
+        _request: crate::host::VoiceMediaRequest,
+    ) -> anyhow::Result<tinychannels_bus::HostStoreVoiceMediaResult> {
+        Ok(tinychannels_bus::HostStoreVoiceMediaResult {
+            media: tinychannels_bus::MediaReference {
+                opaque_id: Some("  ".into()),
+                ..Default::default()
+            },
+            accessible_url: None,
+        })
+    }
+
+    async fn read_voice(
+        &self,
+        _scope: tinychannels_bus::HostVoiceScope,
+        _opaque_id: String,
+    ) -> anyhow::Result<tinychannels_bus::HostReadVoiceMediaResult> {
+        unreachable!("inbound voice fixture only stores media")
+    }
+}
+
+#[tokio::test]
+async fn voice_ingress_refuses_missing_storage_oversized_audio_and_blank_references() {
+    let server = mock_api().await;
+    let update = voice_update("private", None, None);
+    let plain = channel_for(&server, &["alice"]);
+    let message = plain.parse_update_message_or_voice(&update).await.unwrap();
+    let err = plain
+        .voice_note_for_ingress(&update, &message)
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("host voice media storage is unavailable")
+    );
+    assert!(server.received_requests().await.unwrap().is_empty());
+
+    let oversized =
+        usize::try_from(super::super::channel_types::TELEGRAM_MAX_STORED_VOICE_BYTES).unwrap() + 1;
+    mount_voice_download(&server, vec![0; oversized]).await;
+    let store = RecordingVoiceStore::default();
+    let ch = channel_for(&server, &["alice"]).with_voice_media_store(Arc::new(store.clone()));
+    let err = ch
+        .voice_note_for_ingress(&update, &message)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("exceeds the inline host storage"));
+    assert!(store.0.lock().unwrap().is_empty());
+
+    let server = mock_api().await;
+    mount_voice_download(&server, vec![1, 2, 3]).await;
+    let ch =
+        channel_for(&server, &["alice"]).with_voice_media_store(Arc::new(BlankReferenceVoiceStore));
+    let err = ch
+        .voice_note_for_ingress(&update, &message)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("no durable opaque reference"));
+}
+
+#[tokio::test]
+async fn edited_channel_voice_defaults_its_type_and_derives_scope_from_reply_target() {
+    let server = mock_api().await;
+    mount_voice_download(&server, vec![1, 2, 3]).await;
+    let store = RecordingVoiceStore::default();
+    let ch = channel_for(&server, &["alice"]).with_voice_media_store(Arc::new(store.clone()));
+    let mut update = serde_json::json!({
+        "update_id": 5,
+        "edited_message": {
+            "message_id": 70,
+            "chat": { "id": 555, "type": "channel" },
+            "from": { "id": 9, "username": "alice" },
+            "voice": { "file_id": "voice-id", "duration": 2 },
+        }
+    });
+    let message = ch.parse_update_message_or_voice(&update).await.unwrap();
+
+    let note = ch
+        .voice_note_for_ingress(&update, &message)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(note.duration_ms, Some(2000));
+    assert_eq!(note.media.content_type.as_deref(), Some("audio/ogg"));
+
+    update["edited_message"]
+        .as_object_mut()
+        .unwrap()
+        .remove("chat");
+    ch.voice_note_for_ingress(&update, &message)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let scopes = store.0.lock().unwrap();
+    assert_eq!(
+        scopes[0].conversation.kind,
+        tinychannels_bus::ConversationKind::Channel
+    );
+    assert_eq!(scopes[1].conversation.id, "555");
+    assert_eq!(
+        scopes[1].conversation.kind,
+        tinychannels_bus::ConversationKind::Unknown
+    );
+}
+
+#[test]
+fn private_reaction_from_string_actor_chat_keeps_kind_and_timestamp() {
+    let (logs, _guard) = crate::tracing_test_support::capture_logs();
+    let ch = TelegramChannel::new("tok".into(), vec!["-100".into()], false);
+    let reaction = serde_json::json!({ "message_reaction": {
+        "chat": { "id": 3, "type": "private" }, "message_id": 4, "date": 1_700_000_000u64,
+        "actor_chat": { "id": "-100" },
+        "old_reaction": [], "new_reaction": [{ "type": "emoji", "emoji": "👍" }]
+    }});
+
+    let changes = ch.parse_update_reactions(&reaction);
+
+    assert_eq!(changes.len(), 1);
+    assert_eq!(changes[0].sender, "-100");
+    assert_eq!(changes[0].sender_id, "-100");
+    assert_eq!(changes[0].timestamp, Some(1_700_000_000_000));
+    assert_eq!(
+        changes[0].conversation_kind,
+        tinychannels_bus::ConversationKind::Dm
+    );
+
+    let stranger = TelegramChannel::new("tok".into(), vec!["alice".into()], false);
+    assert!(stranger.parse_update_reactions(&reaction).is_empty());
+    assert!(
+        logs.line_with("actor is not allowlisted")
+            .contains("actor=\"-100\"")
+    );
+}
