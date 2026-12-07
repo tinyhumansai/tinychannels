@@ -1133,3 +1133,38 @@ async fn allowlisted_users_are_refused_when_the_server_cannot_tag_accounts() {
         .unwrap()
         .unwrap();
 }
+
+#[tokio::test]
+async fn stopping_after_the_server_reset_the_connection_reports_a_transient_failure() {
+    let (listener, port) = bind().await;
+    let acceptor = acceptor(false);
+    let channel = IrcChannel::new(config(port));
+    let (tls, server) = tokio::join!(channel.connect(), async {
+        let (socket, _) = listener.accept().await.unwrap();
+        acceptor.accept(socket).await.unwrap()
+    });
+    let (_reader, writer) = tokio::io::split(tls.unwrap());
+    *channel.writer.lock().await = Some(writer);
+    server.get_ref().0.set_linger(Some(Duration::ZERO)).unwrap();
+    drop(server);
+
+    let error = loop {
+        match crate::providers::long_tail::LongTail::stop_listener(&channel).await {
+            Err(error) => break error,
+            Ok(()) => {
+                let (tls, server) = tokio::join!(channel.connect(), async {
+                    let (socket, _) = listener.accept().await.unwrap();
+                    acceptor.accept(socket).await.unwrap()
+                });
+                let (_reader, writer) = tokio::io::split(tls.unwrap());
+                *channel.writer.lock().await = Some(writer);
+                server.get_ref().0.set_linger(Some(Duration::ZERO)).unwrap();
+                drop(server);
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+    };
+
+    assert_eq!(error.kind, crate::channel::SendErrorKind::Transient);
+    assert!(error.retryable);
+}

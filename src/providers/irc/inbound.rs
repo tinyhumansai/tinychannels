@@ -179,7 +179,7 @@ impl IrcChannel {
     }
 
     /// Create a TLS connection to the IRC server.
-    async fn connect(
+    pub(super) async fn connect(
         &self,
     ) -> anyhow::Result<tokio_rustls::client::TlsStream<tokio::net::TcpStream>> {
         let addr = format!("{}:{}", self.server, self.port);
