@@ -128,3 +128,7 @@ pub(super) fn file_type(file: &FileStep, voice: bool) -> Result<u8, ChannelSendE
     }
     Ok(kind)
 }
+
+#[cfg(test)]
+#[path = "media_tests.rs"]
+mod tests;
