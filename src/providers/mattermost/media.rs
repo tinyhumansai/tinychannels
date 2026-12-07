@@ -129,3 +129,7 @@ impl MattermostChannel {
         (!bytes.is_empty()).then_some(bytes)
     }
 }
+
+#[cfg(test)]
+#[path = "media_tests.rs"]
+mod tests;
