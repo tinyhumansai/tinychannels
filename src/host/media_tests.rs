@@ -800,3 +800,33 @@ async fn pending_cleanup_filters_scope_state_and_age_before_applying_its_limit()
             .is_some()
     );
 }
+
+#[tokio::test]
+async fn media_is_not_stored_when_its_metadata_cannot_be_prepared_or_reserved() {
+    use tinystoragedrivers_testkit::Failing;
+    use tinystoragedrivers_types::ErrorKind;
+
+    let storage = memory_storage(&Scope::new("module:tinychannels@test").unwrap());
+    let documents = Failing::new(Arc::clone(storage.documents()));
+    let store = ScopedMediaStore::new(Arc::new(documents.clone()), Arc::clone(storage.blobs()));
+
+    documents
+        .faults
+        .fail_operation_nth("documents.ensure_collection", 1, ErrorKind::Unavailable);
+    let error = store
+        .store(media_request(valid_png(), None, None))
+        .await
+        .unwrap_err();
+    assert_eq!(error.to_string(), "media metadata storage is unavailable");
+
+    documents
+        .faults
+        .fail_operation_nth("documents.put", 1, ErrorKind::Unavailable);
+    let error = store
+        .store(media_request(valid_png(), None, None))
+        .await
+        .unwrap_err();
+    assert_eq!(error.to_string(), "media metadata reservation failed");
+
+    assert!(storage.blobs().list("").await.unwrap().is_empty());
+}
