@@ -181,3 +181,87 @@ async fn send_failure_is_returned() {
         other => panic!("unexpected {other:?}"),
     }
 }
+
+#[tokio::test]
+async fn prompts_for_unregistered_or_unsupported_channels_are_not_sent() {
+    let slack = RecordingAdapter::new("slack");
+    let email = RecordingAdapter::new("email");
+    let approval = surface(&[Arc::clone(&slack), Arc::clone(&email)]);
+    approval.record_inbound("slack", "bob", "c", None);
+    let (logs, _guard) = crate::tracing_test_support::capture_logs();
+
+    assert!(matches!(
+        approval.surface(&prompt("teams", "slack_bob_c")).await,
+        SurfaceOutcome::ChannelNotRegistered
+    ));
+    assert!(
+        logs.find(&["WARN", "channel=teams not registered", "request_id=req-1"])
+            .is_some()
+    );
+    assert!(matches!(
+        approval.surface(&prompt("email", "slack_bob_c")).await,
+        SurfaceOutcome::Unsupported
+    ));
+    assert!(slack.sent().is_empty() && email.sent().is_empty());
+}
+
+#[tokio::test]
+async fn surfacing_logs_where_each_prompt_went_or_why_it_did_not() {
+    let discord = RecordingAdapter::new("discord");
+    let failing = Arc::new(RecordingAdapter {
+        name: "signal".into(),
+        fail: true,
+        sent: StdMutex::new(Vec::new()),
+    });
+    let approval = surface(&[Arc::clone(&discord), Arc::clone(&failing)]);
+    approval.record_inbound("discord", "bob", "room-7", None);
+    approval.record_inbound("signal", "bob", "c", None);
+    let (logs, _guard) = crate::tracing_test_support::capture_logs();
+
+    approval
+        .surface(&prompt("discord", "discord_bob_missing"))
+        .await;
+    approval
+        .surface(&prompt("discord", "discord_bob_room-7"))
+        .await;
+    approval.surface(&prompt("signal", "signal_bob_c")).await;
+
+    assert!(
+        logs.find(&["WARN", "thread_id=discord_bob_missing", "TTL-deny"])
+            .is_some()
+    );
+    assert!(
+        logs.find(&[
+            "INFO",
+            "channel=discord",
+            "tool=file_write",
+            "reply_target=room-7"
+        ])
+        .is_some()
+    );
+    assert!(
+        logs.find(&["WARN", "channel=signal", "request_id=req-1", "send refused"])
+            .is_some()
+    );
+}
+
+#[tokio::test]
+async fn a_poisoned_reply_index_keeps_recording_and_serving_contexts() {
+    let adapter = RecordingAdapter::new("telegram");
+    let approval = Arc::new(surface(&[Arc::clone(&adapter)]));
+    let poisoner = Arc::clone(&approval);
+    std::thread::spawn(move || {
+        let _held = poisoner.reply_index.lock().unwrap();
+        panic!("poison the reply index");
+    })
+    .join()
+    .unwrap_err();
+    assert!(approval.reply_index.is_poisoned());
+
+    approval.record_inbound("telegram", "alice", "chat-3", Some("topic-1"));
+    let ctx = approval
+        .reply_context("telegram_alice_chat-3")
+        .expect("recorded despite poison");
+    assert_eq!(ctx.reply_target, "chat-3");
+    assert_eq!(ctx.thread_ts.as_deref(), Some("topic-1"));
+}
