@@ -116,3 +116,6 @@ mod lark_feature_smoke_tests;
 
 #[cfg(test)]
 mod provider_test_support;
+
+#[cfg(test)]
+mod tracing_test_support;
