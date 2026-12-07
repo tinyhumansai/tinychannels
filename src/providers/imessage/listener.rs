@@ -268,3 +268,7 @@ impl IMessageChannel {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "listener_tests.rs"]
+mod tests;
