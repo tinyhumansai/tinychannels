@@ -3996,3 +3996,301 @@ async fn listen_loop(
     let (_cancel, receiver) = tokio::sync::watch::channel(false);
     channel.listen_loop(Some(tx), None, receiver).await
 }
+
+struct KeyedMediaFixture(std::collections::HashMap<String, crate::host::StoredMedia>);
+
+#[async_trait::async_trait]
+impl crate::host::MediaRepository for KeyedMediaFixture {
+    async fn store_media(
+        &self,
+        _request: crate::host::MediaStoreRequest,
+    ) -> anyhow::Result<tinychannels_bus::MediaReference> {
+        anyhow::bail!("fixture is read-only")
+    }
+
+    async fn read_media(
+        &self,
+        _scope: crate::host::MediaScope,
+        opaque_id: String,
+        _max_bytes: u64,
+    ) -> anyhow::Result<crate::host::StoredMedia> {
+        self.0
+            .get(&opaque_id)
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("fixture has no media {opaque_id}"))
+    }
+}
+
+fn stored_png(bytes: Vec<u8>) -> crate::host::StoredMedia {
+    crate::host::StoredMedia {
+        media: tinychannels_bus::MediaReference {
+            kind: tinychannels_bus::MediaKind::Image,
+            ..Default::default()
+        },
+        content_type: "image/png".into(),
+        file_name: Some("photo.png".into()),
+        bytes,
+    }
+}
+
+fn text_part(text: &str) -> tinychannels_bus::OutboundContentPart {
+    tinychannels_bus::OutboundContentPart::Content {
+        part: tinychannels_bus::ContentPart::Text {
+            text: text.into(),
+            markdown_dialect: None,
+        },
+    }
+}
+
+fn image_part(opaque_id: &str, caption: Option<String>) -> tinychannels_bus::OutboundContentPart {
+    tinychannels_bus::OutboundContentPart::Content {
+        part: tinychannels_bus::ContentPart::Image {
+            media: tinychannels_bus::MediaReference {
+                opaque_id: Some(opaque_id.into()),
+                kind: tinychannels_bus::MediaKind::Image,
+                ..Default::default()
+            },
+            caption,
+            alt_text: None,
+        },
+    }
+}
+
+fn keyed_media_channel(
+    server: &MockServer,
+    media: &[(&str, crate::host::StoredMedia)],
+) -> TelegramChannel {
+    channel_for(server, &["*"]).with_media_repository(Arc::new(KeyedMediaFixture(
+        media
+            .iter()
+            .map(|(id, stored)| ((*id).to_owned(), stored.clone()))
+            .collect(),
+    )))
+}
+
+#[tokio::test]
+async fn typed_media_sends_leading_text_before_media_in_one_receipt() {
+    let server = mock_api().await;
+    mount_post(
+        &server,
+        "sendMessage",
+        ok_with(serde_json::json!({ "message_id": 930 })),
+    )
+    .await;
+    mount_post(
+        &server,
+        "sendPhoto",
+        ok_with(serde_json::json!({ "message_id": 931 })),
+    )
+    .await;
+    let channel = keyed_media_channel(&server, &[("photo", stored_png(png_with_dimensions(8, 8)))]);
+    let mut message = image_message("unused");
+    message.parts = vec![
+        text_part("intro <tool_call>hidden</tool_call>"),
+        image_part("photo", None),
+    ];
+
+    let outcome = channel.send_v2_with_receipt(&message).await.unwrap();
+
+    assert!(outcome.error.is_none());
+    assert_eq!(outcome.receipt.platform_message_ids, ["930", "931"]);
+    let kinds: Vec<_> = outcome.receipt.parts.iter().map(|part| part.kind).collect();
+    assert_eq!(
+        kinds,
+        [
+            tinychannels_bus::channel::MessageReceiptPartKind::Text,
+            tinychannels_bus::channel::MessageReceiptPartKind::Media,
+        ]
+    );
+    assert_eq!(
+        outcome
+            .receipt
+            .parts
+            .iter()
+            .map(|part| part.index)
+            .collect::<Vec<_>>(),
+        [0, 1]
+    );
+    let sent = json_bodies(&server, "sendMessage").await;
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0]["text"], "intro");
+    assert_eq!(sent[0]["message_thread_id"], "18");
+    assert_eq!(sent[0]["reply_to_message_id"], 27);
+}
+
+#[tokio::test]
+async fn typed_media_keeps_delivered_chunks_when_later_text_is_cut_short() {
+    let server = mock_api().await;
+    mount_post(
+        &server,
+        "sendPhoto",
+        ok_with(serde_json::json!({ "message_id": 940 })),
+    )
+    .await;
+    Mock::given(method("POST"))
+        .and(path(api_path("sendMessage")))
+        .respond_with(ok_with(serde_json::json!({ "message_id": 941 })))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    mount_post(&server, "sendMessage", ok_with(serde_json::json!(true))).await;
+    let channel = keyed_media_channel(&server, &[("photo", stored_png(png_with_dimensions(8, 8)))]);
+    let mut message = image_message("unused");
+    let long_text = "word ".repeat(1_200);
+    message.parts = vec![image_part("photo", None), text_part(&long_text)];
+
+    let outcome = channel.send_v2_with_receipt(&message).await.unwrap();
+
+    assert_eq!(outcome.receipt.platform_message_ids, ["940", "941"]);
+    assert_eq!(
+        outcome.receipt.parts[1].kind,
+        tinychannels_bus::channel::MessageReceiptPartKind::Text
+    );
+    let error = outcome.error.expect("cut-short text is reported");
+    assert!(error.sent_before_error);
+    assert!(!error.retryable);
+    assert!(error.message.contains("sent only part"));
+    assert_eq!(json_bodies(&server, "sendMessage").await.len(), 2);
+}
+
+#[tokio::test]
+async fn typed_media_without_any_delivered_part_returns_the_text_failure() {
+    let server = mock_api().await;
+    mount_post(&server, "sendMessage", ok_with(serde_json::json!(true))).await;
+    let channel = keyed_media_channel(&server, &[("photo", stored_png(png_with_dimensions(8, 8)))]);
+    let mut message = image_message("unused");
+    message.parts = vec![text_part("intro"), image_part("photo", None)];
+
+    let error = channel.send_v2_with_receipt(&message).await.unwrap_err();
+
+    assert!(
+        error
+            .downcast_ref::<super::super::channel_send::PartialTextSendError>()
+            .is_some()
+    );
+    assert!(raw_bodies(&server, "sendPhoto").await.is_empty());
+}
+
+#[tokio::test]
+async fn typed_media_reports_later_media_failures_after_delivered_text() {
+    let mut oversized_photo = png_with_dimensions(8, 8);
+    oversized_photo.resize(10 * 1024 * 1024 + 1, 0);
+    let mut wrong_kind = stored_png(png_with_dimensions(8, 8));
+    wrong_kind.media.kind = tinychannels_bus::MediaKind::Video;
+    let cases = [
+        (
+            "caption over limit",
+            stored_png(png_with_dimensions(8, 8)),
+            Some("c".repeat(1_025)),
+            ok_with(serde_json::json!({ "message_id": 1 })),
+            0,
+            "partial or uncertain",
+        ),
+        (
+            "photo over sendPhoto limit",
+            stored_png(oversized_photo),
+            None,
+            ok_with(serde_json::json!({ "message_id": 1 })),
+            0,
+            "partial or uncertain",
+        ),
+        (
+            "photo dimensions out of range",
+            stored_png(png_with_dimensions(1, 100)),
+            None,
+            ok_with(serde_json::json!({ "message_id": 1 })),
+            0,
+            "partial or uncertain",
+        ),
+        (
+            "stored kind mismatch",
+            wrong_kind,
+            None,
+            ok_with(serde_json::json!({ "message_id": 1 })),
+            0,
+            "partial or uncertain",
+        ),
+        (
+            "upload rejected",
+            stored_png(png_with_dimensions(8, 8)),
+            None,
+            ResponseTemplate::new(500),
+            1,
+            "sent only part",
+        ),
+    ];
+
+    for (label, stored, caption, photo_response, photo_requests, message_fragment) in cases {
+        let server = mock_api().await;
+        mount_post(
+            &server,
+            "sendMessage",
+            ok_with(serde_json::json!({ "message_id": 950 })),
+        )
+        .await;
+        mount_post(&server, "sendPhoto", photo_response).await;
+        let channel = keyed_media_channel(&server, &[("photo", stored)]);
+        let mut message = image_message("unused");
+        message.parts = vec![text_part("intro"), image_part("photo", caption)];
+
+        let outcome = channel.send_v2_with_receipt(&message).await.unwrap();
+
+        assert_eq!(outcome.receipt.platform_message_ids, ["950"], "{label}");
+        let error = outcome.error.expect(label);
+        assert!(error.sent_before_error, "{label}");
+        assert!(!error.retryable, "{label}");
+        assert!(error.message.contains(message_fragment), "{label}");
+        assert_eq!(
+            raw_bodies(&server, "sendPhoto").await.len(),
+            photo_requests,
+            "{label}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn native_draft_upsert_treats_transport_failures_as_already_attempted() {
+    let mut channel = TelegramChannel::new(TOKEN.into(), vec!["*".into()], false);
+    channel.api_base = dead_base();
+    let previous = telegram_receipt(Some("81"));
+
+    let create = channel
+        .upsert_draft(None, edit_intent("-10042"))
+        .await
+        .unwrap_err();
+    assert_eq!(create.kind, crate::channel::SendErrorKind::Transient);
+    assert_eq!(create.message, "Telegram draft creation transport failed");
+    assert!(create.sent_before_error);
+    assert!(!create.retryable);
+
+    let edit = channel
+        .upsert_draft(Some(&previous), edit_intent("-10042"))
+        .await
+        .unwrap_err();
+    assert_eq!(edit.kind, crate::channel::SendErrorKind::Transient);
+    assert_eq!(edit.message, "Telegram draft edit transport failed");
+    assert!(edit.sent_before_error);
+    assert!(!edit.retryable);
+}
+
+#[tokio::test]
+async fn native_draft_creation_with_unreadable_response_is_already_attempted() {
+    let server = mock_api().await;
+    mount_post(
+        &server,
+        "sendMessage",
+        ResponseTemplate::new(200).set_body_string("not json"),
+    )
+    .await;
+    let channel = channel_for(&server, &["*"]);
+
+    let error = channel
+        .upsert_draft(None, edit_intent("-10042"))
+        .await
+        .unwrap_err();
+
+    assert_eq!(error.message, "Telegram draft creation response failed");
+    assert!(error.sent_before_error);
+    assert!(!error.retryable);
+    assert_eq!(json_bodies(&server, "sendMessage").await.len(), 1);
+}
