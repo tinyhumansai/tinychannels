@@ -2053,3 +2053,6 @@ async fn uncertain_send_diagnostics_report_only_shape_counts_without_message_or_
         );
     }
 }
+
+#[path = "mod_failure_paths_tests.rs"]
+mod failure_paths;
