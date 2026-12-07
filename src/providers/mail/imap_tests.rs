@@ -188,3 +188,172 @@ async fn imap_acknowledgment_propagates_connection_failure() {
         .unwrap_err();
     assert!(matches!(error, MailError::Transport(detail) if detail.contains("imap connect")));
 }
+
+/// A plaintext IMAP server whose untagged reply and final status for each
+/// command come from `respond`; a `MALFORMED` status answers with an unparsable
+/// line. Returns every command line it received.
+async fn scripted_imap(
+    respond: fn(&str) -> (Vec<u8>, &'static str),
+) -> (u16, tokio::task::JoinHandle<Vec<String>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let handle = tokio::spawn(async move {
+        let (sock, _) = listener.accept().await.unwrap();
+        let (read, mut write) = sock.into_split();
+        let mut lines = BufReader::new(read).lines();
+        let mut seen = Vec::new();
+        write.write_all(b"* OK fake ready\r\n").await.unwrap();
+        while let Ok(Some(line)) = lines.next_line().await {
+            seen.push(line.clone());
+            let (tag, command) = line.split_once(' ').unwrap_or((line.as_str(), ""));
+            let upper = command.to_ascii_uppercase();
+            let (mut reply, status) = respond(&upper);
+            if status == "MALFORMED" {
+                let _ = write.write_all(b"* 1 FETCH (UID \x01\x02 ((((\r\n").await;
+                let _ = write
+                    .write_all(format!("{tag} OK done\r\n").as_bytes())
+                    .await;
+                continue;
+            }
+            reply.extend_from_slice(format!("{tag} {status}\r\n").as_bytes());
+            if write.write_all(&reply).await.is_err() || upper.starts_with("LOGOUT") {
+                break;
+            }
+        }
+        seen
+    });
+    (port, handle)
+}
+
+async fn session_on(port: u16) -> Session<TcpStream> {
+    let tcp = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    open_session(tcp, &creds(port), "INBOX").await.unwrap()
+}
+
+#[tokio::test]
+async fn rejected_login_never_selects_a_mailbox() {
+    let (port, server) = scripted_imap(|command| {
+        if command.starts_with("LOGIN") {
+            (Vec::new(), "NO bad credentials")
+        } else {
+            (Vec::new(), "OK done")
+        }
+    })
+    .await;
+    let tcp = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let error = open_session(tcp, &creds(port), "INBOX").await.unwrap_err();
+    assert!(matches!(&error, MailError::Transport(detail) if detail.starts_with("imap login")));
+    let commands = server.await.unwrap();
+    assert!(
+        !commands.iter().any(|c| c.contains("SELECT")),
+        "{commands:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_missing_mailbox_fails_the_session() {
+    let (port, _server) = scripted_imap(|command| {
+        if command.starts_with("SELECT") {
+            (Vec::new(), "NO no such mailbox")
+        } else {
+            (Vec::new(), "OK done")
+        }
+    })
+    .await;
+    let tcp = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let error = open_session(tcp, &creds(port), "Missing")
+        .await
+        .unwrap_err();
+    assert!(matches!(&error, MailError::Transport(detail) if detail.starts_with("imap select")));
+}
+
+#[tokio::test]
+async fn an_empty_search_fetches_nothing() {
+    let (port, server) = scripted_imap(|command| {
+        if command.starts_with("UID SEARCH") {
+            (b"* SEARCH\r\n".to_vec(), "OK done")
+        } else {
+            (Vec::new(), "OK done")
+        }
+    })
+    .await;
+    let mut session = session_on(port).await;
+    assert!(fetch_unseen_on(&mut session).await.unwrap().is_empty());
+    let _ = session.logout().await;
+    let commands = server.await.unwrap();
+    assert!(
+        !commands.iter().any(|c| c.contains("UID FETCH")),
+        "{commands:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_malformed_search_reply_is_a_transport_error() {
+    let (port, _server) = scripted_imap(|command| {
+        if command.starts_with("UID SEARCH") {
+            (Vec::new(), "MALFORMED")
+        } else {
+            (Vec::new(), "OK done")
+        }
+    })
+    .await;
+    let mut session = session_on(port).await;
+    let error = fetch_unseen_on(&mut session).await.unwrap_err();
+    assert!(matches!(&error, MailError::Transport(detail) if detail.starts_with("imap search")));
+}
+
+#[tokio::test]
+async fn fetch_responses_without_a_body_are_skipped() {
+    let (port, _server) = scripted_imap(|command| {
+        if command.starts_with("UID SEARCH") {
+            (b"* SEARCH 3 7\r\n".to_vec(), "OK done")
+        } else if command.starts_with("UID FETCH") {
+            let mut reply = b"* 1 FETCH (UID 3)\r\n".to_vec();
+            reply.extend_from_slice(
+                format!("* 2 FETCH (UID 7 BODY[] {{{}}}\r\n", BOB.len()).as_bytes(),
+            );
+            reply.extend_from_slice(BOB);
+            reply.extend_from_slice(b")\r\n");
+            (reply, "OK done")
+        } else {
+            (Vec::new(), "OK done")
+        }
+    })
+    .await;
+    let mut session = session_on(port).await;
+    let fetched = fetch_unseen_on(&mut session).await.unwrap();
+    assert_eq!(fetched.iter().map(|f| f.uid).collect::<Vec<_>>(), vec![7]);
+    assert_eq!(fetched[0].email.subject, "Second");
+}
+
+#[tokio::test]
+async fn a_malformed_fetch_reply_is_a_transport_error() {
+    let (port, _server) = scripted_imap(|command| {
+        if command.starts_with("UID SEARCH") {
+            (b"* SEARCH 3\r\n".to_vec(), "OK done")
+        } else if command.starts_with("UID FETCH") {
+            (Vec::new(), "MALFORMED")
+        } else {
+            (Vec::new(), "OK done")
+        }
+    })
+    .await;
+    let mut session = session_on(port).await;
+    let error = fetch_unseen_on(&mut session).await.unwrap_err();
+    assert!(matches!(&error, MailError::Transport(detail) if detail.starts_with("imap fetch")));
+}
+
+#[tokio::test]
+async fn a_malformed_store_reply_is_a_transport_error() {
+    let (port, _server) = scripted_imap(|command| {
+        if command.starts_with("UID STORE") {
+            (Vec::new(), "MALFORMED")
+        } else {
+            (Vec::new(), "OK done")
+        }
+    })
+    .await;
+    let mut session = session_on(port).await;
+    let error = store_seen_on(&mut session, &[3]).await.unwrap_err();
+    assert!(matches!(&error, MailError::Transport(detail) if detail.starts_with("imap store")));
+}

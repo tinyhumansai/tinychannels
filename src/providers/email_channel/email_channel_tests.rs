@@ -1835,3 +1835,21 @@ async fn aborting_email_listener_start_releases_ownership_for_restart() {
         .unwrap();
     server.await.unwrap();
 }
+
+#[test]
+fn listener_registration_releases_only_its_own_generation() {
+    let (current, _) = watch::channel(false);
+    let slot: ListenerCancellationSlot = Arc::new(StdMutex::new(Some((2, current))));
+
+    drop(ListenerRegistration {
+        slot: slot.clone(),
+        generation: 1,
+    });
+    assert_eq!(slot.lock().unwrap().as_ref().map(|(g, _)| *g), Some(2));
+
+    drop(ListenerRegistration {
+        slot: slot.clone(),
+        generation: 2,
+    });
+    assert!(slot.lock().unwrap().is_none());
+}
