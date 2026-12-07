@@ -322,3 +322,56 @@ async fn download_url_surfaces_http_error_status() {
         other => panic!("expected Media error, got {other:?}"),
     }
 }
+
+#[test]
+fn webp_lossy_and_lossless_dims_parse() {
+    let mut lossy = vec![0u8; 30];
+    lossy[..4].copy_from_slice(b"RIFF");
+    lossy[8..12].copy_from_slice(b"WEBP");
+    lossy[12..16].copy_from_slice(b"VP8 ");
+    lossy[23..26].copy_from_slice(&[0x9D, 0x01, 0x2A]);
+    lossy[26..28].copy_from_slice(&640u16.to_le_bytes());
+    lossy[28..30].copy_from_slice(&(480u16 | 0xC000).to_le_bytes());
+    assert_eq!(
+        parse_image_size(&lossy),
+        Some(ImageDims {
+            width: 640,
+            height: 480
+        })
+    );
+
+    let mut lossless = vec![0u8; 25];
+    lossless[..4].copy_from_slice(b"RIFF");
+    lossless[8..12].copy_from_slice(b"WEBP");
+    lossless[12..16].copy_from_slice(b"VP8L");
+    lossless[20] = 0x2F;
+    let bits: u32 = (320 - 1) | ((200 - 1) << 14);
+    lossless[21..25].copy_from_slice(&bits.to_le_bytes());
+    assert_eq!(
+        parse_image_size(&lossless),
+        Some(ImageDims {
+            width: 320,
+            height: 200
+        })
+    );
+
+    lossless[20] = 0;
+    assert_eq!(parse_image_size(&lossless), None);
+}
+
+#[tokio::test]
+async fn download_url_surfaces_connection_failures() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    drop(listener);
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    let err = download_url(&client, &format!("http://{address}/file.png"), 1)
+        .await
+        .unwrap_err();
+
+    match err {
+        YuanbaoError::Connection(m) => assert!(m.starts_with("download "), "got {m}"),
+        other => panic!("expected Connection, got {other:?}"),
+    }
+}
