@@ -6,7 +6,7 @@
 
 use serde_json::Value;
 
-use crate::config::EmailConfig;
+use crate::config::{EmailConfig, ImapSecurity};
 
 /// Read a required non-empty string credential field.
 fn require_cred_str(creds: &serde_json::Map<String, Value>, key: &str) -> Result<String, String> {
@@ -27,6 +27,31 @@ fn optional_cred_str(creds: &serde_json::Map<String, Value>, key: &str) -> Optio
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string)
+}
+
+fn parse_imap_security(value: Option<&Value>) -> Result<ImapSecurity, String> {
+    match value {
+        None => Ok(ImapSecurity::Tls),
+        Some(Value::String(value)) => match value.trim() {
+            "tls" => Ok(ImapSecurity::Tls),
+            "starttls" => Ok(ImapSecurity::StartTls),
+            "none" => Ok(ImapSecurity::None),
+            other => Err(format!("invalid imap_security: {other}")),
+        },
+        Some(_) => Err("invalid imap_security: expected tls, starttls, or none".into()),
+    }
+}
+
+fn parse_strict_bool(
+    creds: &serde_json::Map<String, Value>,
+    key: &str,
+    default: bool,
+) -> Result<bool, String> {
+    match creds.get(key) {
+        None => Ok(default),
+        Some(Value::Bool(value)) => Ok(*value),
+        Some(_) => Err(format!("invalid {key}: expected a boolean")),
+    }
 }
 
 /// Parse a `u16` port from a string/number credential field, falling back to
@@ -110,6 +135,10 @@ pub fn build_email_config(
     Ok(EmailConfig {
         imap_host: require_cred_str(creds, "imap_host")?,
         imap_port: parse_port_field(creds, "imap_port", 993)?,
+        imap_security: parse_imap_security(creds.get("imap_security"))?,
+        imap_ca_file: optional_cred_str(creds, "imap_ca_file").map(Into::into),
+        imap_pinned_cert_file: optional_cred_str(creds, "imap_pinned_cert_file").map(Into::into),
+        imap_accept_invalid_certs: parse_strict_bool(creds, "imap_accept_invalid_certs", false)?,
         imap_folder: optional_cred_str(creds, "imap_folder").unwrap_or_else(|| "INBOX".to_string()),
         smtp_host: require_cred_str(creds, "smtp_host")?,
         smtp_port: parse_port_field(creds, "smtp_port", 465)?,
