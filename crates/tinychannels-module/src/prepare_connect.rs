@@ -81,3 +81,7 @@ pub(crate) fn config_update(
     };
     Ok(Some(update))
 }
+
+#[cfg(test)]
+#[path = "prepare_connect_tests.rs"]
+mod tests;

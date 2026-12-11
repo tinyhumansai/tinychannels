@@ -1621,3 +1621,97 @@ mod v2 {
             .unwrap();
     }
 }
+
+#[cfg(feature = "whatsapp-web")]
+struct ScriptedRejectingSink {
+    retryable_failures: std::sync::atomic::AtomicUsize,
+}
+
+#[cfg(feature = "whatsapp-web")]
+#[async_trait]
+impl crate::channel::ChannelInboundSink for ScriptedRejectingSink {
+    async fn push(
+        &self,
+        envelope: tinychannels_bus::ChannelInboundEnvelope,
+    ) -> Result<(), crate::channel::ChannelSendError> {
+        self.push_ingress(tinychannels_bus::ChannelIngress::Inbound(envelope))
+            .await
+    }
+
+    async fn push_ingress(
+        &self,
+        _ingress: tinychannels_bus::ChannelIngress,
+    ) -> Result<(), crate::channel::ChannelSendError> {
+        let retryable = self
+            .retryable_failures
+            .fetch_update(
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+                |remaining| remaining.checked_sub(1),
+            )
+            .is_ok();
+        Err(crate::channel::ChannelSendError {
+            kind: if retryable {
+                crate::channel::SendErrorKind::Transient
+            } else {
+                crate::channel::SendErrorKind::Forbidden
+            },
+            message: "host refused the ingress".into(),
+            retryable,
+            ..Default::default()
+        })
+    }
+}
+
+#[tokio::test]
+#[cfg(feature = "whatsapp-web")]
+async fn typed_ingress_retries_transient_failures_then_reports_a_rejection() {
+    let sink = ScriptedRejectingSink {
+        retryable_failures: std::sync::atomic::AtomicUsize::new(1),
+    };
+    let shutdown = tokio::sync::Notify::new();
+    let (_cancel, mut cancellation) = tokio::sync::watch::channel(false);
+
+    let failure = deliver_typed_ingress(
+        &sink,
+        &tinychannels_bus::ChannelIngress::Inbound(Default::default()),
+        &shutdown,
+        &mut cancellation,
+    )
+    .await
+    .unwrap_err();
+
+    match failure {
+        TypedDeliveryFailure::Rejected(error) => {
+            assert_eq!(error.kind, crate::channel::SendErrorKind::Forbidden);
+            assert!(!error.retryable);
+        }
+        TypedDeliveryFailure::Cancelled => panic!("a host rejection is not a cancellation"),
+    }
+    assert_eq!(
+        sink.retryable_failures
+            .load(std::sync::atomic::Ordering::SeqCst),
+        0
+    );
+}
+
+#[test]
+#[cfg(feature = "whatsapp-web")]
+fn blank_and_digitless_recipients_are_rejected() {
+    let channel = make_channel();
+
+    assert!(
+        channel
+            .recipient_to_jid("   ")
+            .unwrap_err()
+            .to_string()
+            .contains("cannot be empty")
+    );
+    assert!(
+        channel
+            .recipient_to_jid("call me")
+            .unwrap_err()
+            .to_string()
+            .contains("valid phone number")
+    );
+}

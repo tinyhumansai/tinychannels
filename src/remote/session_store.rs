@@ -311,3 +311,7 @@ pub async fn mark_turn(store: &RemoteSessionStore, channel: &str, reply_target: 
         );
     }
 }
+
+#[cfg(test)]
+#[path = "session_store_tests.rs"]
+mod tests;

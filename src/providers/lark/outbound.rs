@@ -177,3 +177,7 @@ pub(super) fn uncertain_send(message: &str) -> ChannelSendError {
         ..Default::default()
     }
 }
+
+#[cfg(test)]
+#[path = "outbound_tests.rs"]
+mod tests;

@@ -1712,3 +1712,51 @@ async fn adapter_typing_port_serves_start_stop_and_refresh_interactions() {
             .is_none()
     );
 }
+
+struct RejectingTyping;
+
+#[async_trait::async_trait]
+impl tinychannels::channel::ChannelTyping for RejectingTyping {
+    async fn start_typing(
+        &self,
+        _conversation_id: &str,
+    ) -> std::result::Result<(), ChannelSendError> {
+        Err(ChannelSendError::new("provider detail: start"))
+    }
+
+    async fn stop_typing(
+        &self,
+        _conversation_id: &str,
+    ) -> std::result::Result<(), ChannelSendError> {
+        Err(ChannelSendError::new("provider detail: stop"))
+    }
+}
+
+#[tokio::test]
+async fn adapter_typing_failures_map_to_generic_bus_failures() {
+    let port: Arc<dyn tinychannels::channel::ChannelTyping> = Arc::new(RejectingTyping);
+    let mut typing = TypingRefreshes::new();
+    for (interaction, expected) in [
+        (
+            tinychannels_bus::ChannelInteraction::StartTyping {
+                recipient: "room-1".into(),
+            },
+            "provider typing start failed",
+        ),
+        (
+            tinychannels_bus::ChannelInteraction::StopTyping {
+                recipient: "room-1".into(),
+            },
+            "provider typing stop failed",
+        ),
+    ] {
+        let error = dispatch_adapter_typing(&port, "fixture", &interaction, &mut typing)
+            .await
+            .expect("typing interactions are dispatched to the typing port")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(expected), "{error}");
+        assert!(!error.contains("provider detail"), "{error}");
+    }
+    assert!(typing.is_empty());
+}

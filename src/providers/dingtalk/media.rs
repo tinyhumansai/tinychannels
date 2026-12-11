@@ -162,3 +162,7 @@ impl DingTalkChannel {
         (!bytes.is_empty()).then_some((bytes, mime))
     }
 }
+
+#[cfg(test)]
+#[path = "media_tests.rs"]
+mod tests;

@@ -1327,3 +1327,94 @@ async fn public_adapter_retries_a_message_after_the_supplied_sink_rejects_it() {
         .expect("retry listener should stop cleanly");
     assert!(received.try_recv().is_err());
 }
+
+fn listener_state(id: u64, cancel: watch::Sender<bool>, started: bool) -> YuanbaoListenerState {
+    YuanbaoListenerState {
+        id,
+        cancel,
+        connection_started: started,
+        connection_done: false,
+        abandoned: false,
+    }
+}
+
+fn poison_listener_slot(slot: &ListenerSlot) {
+    std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                let _guard = slot.lock().unwrap();
+                panic!("poison the listener slot");
+            })
+            .join()
+            .unwrap_err();
+    });
+}
+
+#[test]
+fn listener_registration_on_an_empty_slot_only_cancels_itself() {
+    let listener: ListenerSlot = Arc::new(std::sync::Mutex::new(None));
+    let (cancel, cancelled) = watch::channel(false);
+
+    drop(YuanbaoListenerRegistration {
+        listener: Arc::clone(&listener),
+        id: 1,
+        cancel,
+    });
+
+    assert!(*cancelled.borrow());
+    assert!(listener.lock().unwrap().is_none());
+}
+
+#[test]
+fn abandoned_listener_is_released_once_its_connection_finishes() {
+    let listener: ListenerSlot = Arc::new(std::sync::Mutex::new(None));
+    let (cancel, _cancelled) = watch::channel(false);
+    *listener.lock().unwrap() = Some(listener_state(4, cancel.clone(), true));
+
+    drop(YuanbaoListenerRegistration {
+        listener: Arc::clone(&listener),
+        id: 4,
+        cancel,
+    });
+    assert!(
+        listener
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|owner| owner.abandoned),
+        "a running connection keeps the slot until it completes"
+    );
+
+    drop(YuanbaoConnectionRegistration {
+        listener: Arc::clone(&listener),
+        id: 4,
+    });
+    assert!(listener.lock().unwrap().is_none());
+}
+
+#[tokio::test]
+async fn poisoned_listener_slot_still_guards_stops_and_drops_the_owner() {
+    let channel = YuanbaoChannel::new(good_cfg()).unwrap();
+    let (cancel, cancelled) = watch::channel(false);
+    *channel.listener.lock().unwrap() = Some(listener_state(9, cancel, false));
+    poison_listener_slot(&channel.listener);
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+
+    let busy = channel
+        .start_typed_listener(&PublicAdapterSink(tx))
+        .await
+        .unwrap_err();
+    assert!(busy.message.contains("already running"));
+    assert!(busy.retryable);
+
+    channel.stop_typed_listener();
+    assert!(*cancelled.borrow());
+
+    let (replacement, replacement_cancelled) = watch::channel(false);
+    *channel
+        .listener
+        .lock()
+        .unwrap_or_else(|error| error.into_inner()) = Some(listener_state(10, replacement, false));
+    drop(channel);
+    assert!(*replacement_cancelled.borrow());
+}

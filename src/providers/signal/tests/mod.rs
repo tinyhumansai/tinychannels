@@ -70,6 +70,44 @@ fn typed_text_intent(recipient: &str, content: &str) -> tinychannels_bus::Channe
     }
 }
 
+#[test]
+fn listener_registration_releases_only_its_own_generation() {
+    let (current, _) = tokio::sync::watch::channel(false);
+    let slot: ListenerCancellationSlot = Arc::new(std::sync::Mutex::new(Some((2, current))));
+
+    drop(ListenerRegistration {
+        slot: slot.clone(),
+        generation: 1,
+    });
+    assert_eq!(slot.lock().unwrap().as_ref().map(|(g, _)| *g), Some(2));
+
+    drop(ListenerRegistration {
+        slot: slot.clone(),
+        generation: 2,
+    });
+    assert!(slot.lock().unwrap().is_none());
+}
+
+#[test]
+fn listener_registration_releases_its_slot_after_the_lock_is_poisoned() {
+    let (current, _) = tokio::sync::watch::channel(false);
+    let slot: ListenerCancellationSlot = Arc::new(std::sync::Mutex::new(Some((3, current))));
+    let poisoner = slot.clone();
+    std::thread::spawn(move || {
+        let _held = poisoner.lock().unwrap();
+        panic!("poison the listener slot");
+    })
+    .join()
+    .unwrap_err();
+
+    drop(ListenerRegistration {
+        slot: slot.clone(),
+        generation: 3,
+    });
+
+    assert!(slot.lock().unwrap_or_else(|e| e.into_inner()).is_none());
+}
+
 #[path = "configuration_tests.rs"]
 mod configuration_tests;
 #[path = "transport_tests.rs"]

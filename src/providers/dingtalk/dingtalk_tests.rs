@@ -729,3 +729,53 @@ async fn unauthorized_attachment_callback_is_not_downloaded_or_published() {
     assert_eq!(requests.len(), 1, "only gateway registration is expected");
     assert_eq!(requests[0].target, "/v1.0/gateway/connections/open");
 }
+
+#[test]
+fn dropping_a_stale_listener_registration_keeps_the_current_owner() {
+    let channel = DingTalkChannel::new("id".into(), "secret".into(), vec![]);
+    let (current, _cancellation) = channel.begin_listener().unwrap();
+
+    drop(ListenerRegistration {
+        channel: &channel,
+        id: Uuid::new_v4(),
+    });
+    assert_eq!(
+        channel.listener.lock().unwrap().as_ref().map(|(id, _)| *id),
+        Some(current)
+    );
+
+    drop(ListenerRegistration {
+        channel: &channel,
+        id: current,
+    });
+    assert!(channel.listener.lock().unwrap().is_none());
+}
+
+#[test]
+fn listener_registration_releases_ownership_after_a_poisoned_lock() {
+    let channel = DingTalkChannel::new("id".into(), "secret".into(), vec![]);
+    let (current, _cancellation) = channel.begin_listener().unwrap();
+    std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                let _guard = channel.listener.lock().unwrap();
+                panic!("poison the listener lock");
+            })
+            .join()
+            .unwrap_err();
+    });
+
+    drop(ListenerRegistration {
+        channel: &channel,
+        id: current,
+    });
+
+    assert!(
+        channel
+            .listener
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .is_none()
+    );
+    assert!(channel.begin_listener().is_ok());
+}

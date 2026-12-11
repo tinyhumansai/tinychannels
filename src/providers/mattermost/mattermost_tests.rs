@@ -668,3 +668,32 @@ async fn listener_recovers_from_invalid_json_and_delivers_posts_in_time_order() 
         server.verify().await;
     }).await.unwrap();
 }
+
+#[test]
+fn listener_registration_cancels_itself_and_releases_only_its_own_slot() {
+    let channel = make_channel(vec![], true);
+    let (current, current_cancellation) = tokio::sync::watch::channel(false);
+    *channel.listener_cancel.lock() = Some(current.clone());
+    let (stale, stale_cancellation) = tokio::sync::watch::channel(false);
+
+    drop(ListenerRegistration {
+        channel: &channel,
+        cancel: stale,
+    });
+    assert!(*stale_cancellation.borrow());
+    assert!(!*current_cancellation.borrow());
+    assert!(
+        channel
+            .listener_cancel
+            .lock()
+            .as_ref()
+            .is_some_and(|active| active.same_channel(&current))
+    );
+
+    drop(ListenerRegistration {
+        channel: &channel,
+        cancel: current,
+    });
+    assert!(*current_cancellation.borrow());
+    assert!(channel.listener_cancel.lock().is_none());
+}

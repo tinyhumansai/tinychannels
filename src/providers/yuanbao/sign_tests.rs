@@ -273,3 +273,52 @@ async fn clear_locks_drops_all_per_app_key_mutexes() {
     mgr.clear_locks().await;
     assert!(mgr.locks.lock().await.is_empty());
 }
+
+#[tokio::test]
+async fn get_token_rejects_unreadable_and_dataless_success_bodies() {
+    let server = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .and(wiremock::matchers::path(SIGN_PATH))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_string("not json"))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .and(wiremock::matchers::path(SIGN_PATH))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"code": 0, "data": "token"})),
+        )
+        .mount(&server)
+        .await;
+    let mgr = SignManager::new(reqwest::Client::new());
+
+    match mgr.get_token("ak", "sk", &server.uri(), "").await {
+        Err(YuanbaoError::AuthFailed(m)) => assert!(m.contains("sign-token body"), "got {m}"),
+        other => panic!("expected AuthFailed, got {other:?}"),
+    }
+    match mgr.get_token("ak", "sk", &server.uri(), "").await {
+        Err(YuanbaoError::AuthFailed(m)) => assert!(m.contains("missing 'data'"), "got {m}"),
+        other => panic!("expected AuthFailed, got {other:?}"),
+    }
+    assert!(mgr.cached("ak").await.is_none());
+}
+
+#[tokio::test]
+async fn get_token_reports_a_connection_error_after_exhausting_retries() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    drop(listener);
+    let mgr = SignManager::new(reqwest::Client::builder().no_proxy().build().unwrap());
+
+    let err = mgr
+        .get_token("ak", "sk", &format!("http://{address}"), "")
+        .await
+        .unwrap_err();
+
+    match err {
+        YuanbaoError::Connection(m) => assert!(m.starts_with("sign-token:"), "got {m}"),
+        other => panic!("expected Connection, got {other:?}"),
+    }
+    assert!(mgr.cached("ak").await.is_none());
+}
