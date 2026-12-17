@@ -10,8 +10,6 @@
 
 use anyhow::Result;
 #[cfg(feature = "email")]
-use anyhow::anyhow;
-#[cfg(feature = "email")]
 use async_imap::Session;
 #[cfg(feature = "email")]
 use async_imap::extensions::idle::IdleResponse;
@@ -22,10 +20,6 @@ use futures::TryStreamExt;
 #[cfg(feature = "email")]
 #[cfg(any(test, debug_assertions))]
 use mail_parser::MessageParser;
-#[cfg(feature = "email")]
-use rustls::{ClientConfig, RootCertStore};
-#[cfg(feature = "email")]
-use rustls_pki_types::DnsName;
 #[cfg(feature = "email")]
 use sha2::Digest;
 #[cfg(feature = "email")]
@@ -44,8 +38,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 #[cfg(feature = "email")]
 use tokio::io::{AsyncRead, AsyncWrite};
 #[cfg(feature = "email")]
-use tokio::net::TcpStream;
-#[cfg(feature = "email")]
 use tokio::sync::Mutex;
 #[cfg(all(feature = "email", test))]
 use tokio::sync::mpsc;
@@ -53,13 +45,6 @@ use tokio::sync::mpsc;
 use tokio::sync::watch;
 #[cfg(all(test, feature = "email"))]
 use tokio::time::timeout;
-#[cfg(feature = "email")]
-#[cfg(feature = "email")]
-use tokio_rustls::TlsConnector;
-#[cfg(feature = "email")]
-use tokio_rustls::client::TlsStream;
-#[cfg(feature = "email")]
-use tracing::{debug, error, warn};
 #[cfg(feature = "email")]
 #[cfg(feature = "email")]
 mod capabilities;
@@ -83,15 +68,17 @@ use crate::providers::native::HostPorts as NativeState;
 #[cfg(all(feature = "email", test))]
 use crate::traits::ChannelMessage;
 
-#[cfg(feature = "email")]
-type ImapSession = Session<TlsStream<TcpStream>>;
-
 /// The bounds `async-imap` (runtime-tokio) needs of a connected stream, so the
 /// IMAP exchange after the TLS handshake is testable over plain TCP.
 #[cfg(feature = "email")]
 trait ImapStream: AsyncRead + AsyncWrite + Unpin + std::fmt::Debug + Send {}
 #[cfg(feature = "email")]
 impl<S: AsyncRead + AsyncWrite + Unpin + std::fmt::Debug + Send> ImapStream for S {}
+
+#[cfg(feature = "email")]
+type ImapTransport = Box<dyn ImapStream>;
+#[cfg(feature = "email")]
+type ImapSession = Session<ImapTransport>;
 
 /// Budget for one [`EmailChannel::health_check_with`] IMAP login probe.
 #[cfg(feature = "email")]

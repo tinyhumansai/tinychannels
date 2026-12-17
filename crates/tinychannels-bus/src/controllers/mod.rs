@@ -7,8 +7,8 @@ pub mod schemas;
 pub mod types;
 
 pub use definitions::{
-    AuthModeSpec, ChannelAuthMode, ChannelCapability, ChannelDefinition, FieldRequirement,
-    all_channel_definitions, find_channel_definition,
+    AuthModeSpec, ChannelAuthMode, ChannelCapability, ChannelDefinition, FieldOption,
+    FieldRequirement, all_channel_definitions, find_channel_definition,
 };
 pub use schemas::{
     ChannelControllerField, ChannelControllerFieldType, ChannelControllerSchema,

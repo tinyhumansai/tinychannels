@@ -1,7 +1,7 @@
 use super::*;
 use crate::config::{
-    ChannelsConfig, DingTalkConfig, DiscordConfig, EmailConfig, IMessageConfig, IrcConfig,
-    LarkConfig, MattermostConfig, QQConfig, SignalConfig, SlackConfig, TelegramConfig,
+    ChannelsConfig, DingTalkConfig, DiscordConfig, EmailConfig, IMessageConfig, ImapSecurity,
+    IrcConfig, LarkConfig, MattermostConfig, QQConfig, SignalConfig, SlackConfig, TelegramConfig,
     WhatsAppConfig, YuanbaoConfig,
 };
 
@@ -136,6 +136,10 @@ from_phone = "+15550101"
         email: Some(EmailConfig {
             imap_host: "imap.example".into(),
             imap_port: 993,
+            imap_security: ImapSecurity::Tls,
+            imap_ca_file: None,
+            imap_pinned_cert_file: None,
+            imap_accept_invalid_certs: false,
             imap_folder: "INBOX".into(),
             smtp_host: "smtp.example".into(),
             smtp_port: 465,
@@ -619,6 +623,9 @@ fn email_definition_field_shape_matches_email_config() {
     // fail this assertion before the UI silently stops persisting the field.
     for key in [
         "imap_port",
+        "imap_security",
+        "imap_ca_file",
+        "imap_pinned_cert_file",
         "smtp_port",
         "smtp_tls",
         "from_address",
@@ -636,6 +643,23 @@ fn email_definition_field_shape_matches_email_config() {
             "email optional field {key} must not be required"
         );
     }
+    let imap_security = spec
+        .fields
+        .iter()
+        .find(|f| f.key == "imap_security")
+        .unwrap();
+    assert_eq!(imap_security.field_type, "select");
+    let options = imap_security
+        .options
+        .as_ref()
+        .expect("select options must be present");
+    assert_eq!(
+        options
+            .iter()
+            .map(|option| (option.value.as_str(), option.label.as_str()))
+            .collect::<Vec<_>>(),
+        vec![("tls", "TLS"), ("starttls", "STARTTLS"), ("none", "None")]
+    );
     let smtp_tls = spec.fields.iter().find(|f| f.key == "smtp_tls").unwrap();
     assert_eq!(smtp_tls.field_type, "boolean");
     // Default-on so the UI checkbox is pre-checked and a fresh connect keeps TLS
